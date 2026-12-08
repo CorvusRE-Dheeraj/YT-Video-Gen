@@ -1,0 +1,627 @@
+// AI Workflow Automation Studio — PostgreSQL schema.
+// All timestamps are stored as timestamptz in UTC (Prisma DateTime + @db.Timestamptz).
+// Enums mirror packages/shared/src/enums.ts.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  EDITOR
+  VIEWER
+}
+
+enum WorkflowStatus {
+  DRAFT
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
+enum ExecutionStatus {
+  QUEUED
+  RUNNING
+  WAITING_FOR_PROVIDER
+  WAITING_FOR_APPROVAL
+  SUCCESS
+  FAILED
+  CANCELLED
+  SKIPPED
+}
+
+enum NodeStatus {
+  IDLE
+  PENDING
+  RUNNING
+  WAITING
+  SUCCESS
+  FAILED
+  SKIPPED
+  CANCELLED
+}
+
+enum TriggerType {
+  MANUAL
+  SCHEDULE
+  WEBHOOK
+  RETRY
+}
+
+enum VideoStatus {
+  GENERATING
+  RENDERED
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  FAILED
+}
+
+enum UploadStatus {
+  PENDING
+  SESSION_CREATED
+  UPLOADING
+  UPLOADED
+  UNCERTAIN
+  FAILED
+}
+
+enum PublicationStatus {
+  NOT_PUBLISHED
+  PRIVATE
+  UNLISTED
+  PUBLIC
+  SCHEDULED
+  SIMULATED
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  REGENERATE
+}
+
+enum LogLevel {
+  debug
+  info
+  warn
+  error
+}
+
+enum MediaKind {
+  VIDEO
+  CLIP
+  AUDIO
+  IMAGE
+  SUBTITLE
+  THUMBNAIL
+}
+
+enum OperationStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+enum TopicStatus {
+  ACTIVE
+  DISABLED
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(ADMIN)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @db.Timestamptz(3)
+
+  sessions        Session[]
+  workflows       Workflow[]
+  credentials     Credential[]
+  promptTemplates PromptTemplate[]
+  auditLogs       AuditLog[]
+  brandSettings   BrandSettings?
+  notifications   Notification[]
+  mediaAssets     MediaAsset[]
+  oauthStates     OAuthState[]
+}
+
+model Session {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userAgent String?
+  ip        String?
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+  expiresAt DateTime  @db.Timestamptz(3)
+  revokedAt DateTime? @db.Timestamptz(3)
+
+  @@index([userId])
+}
+
+/// Short-lived OAuth state + PKCE verifier (encrypted) — validated on callback, single use.
+model OAuthState {
+  id                    String   @id // SHA-256 hash of the state value
+  userId                String
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider              String
+  encryptedCodeVerifier String
+  credentialName        String?
+  credentialId          String? // set when re-authorising an existing credential
+  createdAt             DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt             DateTime @db.Timestamptz(3)
+
+  @@index([expiresAt])
+}
+
+// ---------------------------------------------------------------------------
+// Workflows
+// ---------------------------------------------------------------------------
+
+model Workflow {
+  id              String         @id @default(cuid())
+  name            String
+  description     String?
+  ownerId         String
+  owner           User           @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  status          WorkflowStatus @default(DRAFT)
+  /// Editable draft (what the editor shows). Executions always run an immutable WorkflowVersion snapshot.
+  nodes           Json           @default("[]")
+  edges           Json           @default("[]")
+  settings        Json           @default("{}")
+  activeVersionId String?        @unique
+  activeVersion   WorkflowVersion? @relation("ActiveVersion", fields: [activeVersionId], references: [id], onDelete: SetNull)
+  isDemo          Boolean        @default(false)
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @db.Timestamptz(3)
+
+  versions   WorkflowVersion[] @relation("WorkflowVersions")
+  schedule   WorkflowSchedule?
+  executions Execution[]
+  lock       ExecutionLock?
+  videos     GeneratedVideo[]
+
+  @@index([ownerId])
+  @@index([status])
+}
+
+model WorkflowVersion {
+  id         String   @id @default(cuid())
+  workflowId String
+  workflow   Workflow @relation("WorkflowVersions", fields: [workflowId], references: [id], onDelete: Cascade)
+  version    Int
+  /// SHA-256 of the canonical definition; identical drafts reuse the same version.
+  hash       String
+  nodes      Json
+  edges      Json
+  settings   Json
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  activeFor  Workflow?   @relation("ActiveVersion")
+  executions Execution[]
+
+  @@unique([workflowId, version])
+  @@index([workflowId, hash])
+}
+
+model WorkflowSchedule {
+  id             String    @id @default(cuid())
+  workflowId     String    @unique
+  workflow       Workflow  @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  nodeId         String
+  mode           String    @default("interval")
+  interval       Int?
+  intervalUnit   String?
+  cronExpression String?
+  /// Effective cron pattern or interval registered with the queue.
+  pattern        String?
+  everyMs        Int?
+  timezone       String    @default("UTC")
+  description    String?
+  startDate      DateTime? @db.Timestamptz(3)
+  enabled        Boolean   @default(false)
+  nextRunAt      DateTime? @db.Timestamptz(3)
+  lastRunAt      DateTime? @db.Timestamptz(3)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@index([enabled, nextRunAt])
+}
+
+/// Durable per-workflow mutex preventing overlapping executions (in addition to queue-level locks).
+model ExecutionLock {
+  workflowId  String   @id
+  workflow    Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  executionId String   @unique
+  acquiredAt  DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt   DateTime @db.Timestamptz(3)
+}
+
+// ---------------------------------------------------------------------------
+// Credentials, prompts, brand
+// ---------------------------------------------------------------------------
+
+model Credential {
+  id              String    @id @default(cuid())
+  ownerId         String
+  owner           User      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  name            String
+  provider        String
+  /// AES-256-GCM encrypted JSON (iv:tag:ciphertext, base64). Never returned to clients.
+  encryptedData   String
+  /// Non-secret display hint, e.g. "••••a1b2".
+  maskedHint      String    @default("")
+  /// Non-secret metadata, e.g. connected YouTube channel id/title.
+  metadata        Json      @default("{}")
+  lastTestedAt    DateTime? @db.Timestamptz(3)
+  lastTestOk      Boolean?
+  lastTestMessage String?
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(3)
+
+  youtubeUploads YouTubeUpload[]
+
+  @@unique([ownerId, name])
+  @@index([ownerId, provider])
+}
+
+model PromptTemplate {
+  id                String   @id @default(cuid())
+  ownerId           String
+  owner             User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  name              String
+  description       String?
+  content           String
+  /// Default values for template variables, e.g. { "target_audience": "beginners" }.
+  variables         Json     @default("{}")
+  category          String   @default("general")
+  version           Int      @default(1)
+  isExample         Boolean  @default(false)
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime @updatedAt @db.Timestamptz(3)
+
+  topics   Topic[]
+  versions PromptTemplateVersion[]
+
+  @@unique([ownerId, name])
+  @@index([ownerId, category])
+}
+
+model PromptTemplateVersion {
+  id               String         @id @default(cuid())
+  promptTemplateId String
+  promptTemplate   PromptTemplate @relation(fields: [promptTemplateId], references: [id], onDelete: Cascade)
+  version          Int
+  name             String
+  content          String
+  variables        Json
+  createdAt        DateTime       @default(now()) @db.Timestamptz(3)
+
+  @@unique([promptTemplateId, version])
+}
+
+model Topic {
+  id               String         @id @default(cuid())
+  promptTemplateId String
+  promptTemplate   PromptTemplate @relation(fields: [promptTemplateId], references: [id], onDelete: Cascade)
+  topic            String
+  status           TopicStatus    @default(ACTIVE)
+  position         Int            @default(0)
+  lastUsedAt       DateTime?      @db.Timestamptz(3)
+  usageCount       Int            @default(0)
+  createdAt        DateTime       @default(now()) @db.Timestamptz(3)
+
+  @@unique([promptTemplateId, topic])
+  @@index([promptTemplateId, status, lastUsedAt])
+}
+
+model BrandSettings {
+  id            String   @id @default(cuid())
+  ownerId       String   @unique
+  owner         User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  brandName     String   @default("")
+  website       String   @default("")
+  logoAssetId   String?
+  tone          String   @default("")
+  audience      String   @default("")
+  callToAction  String   @default("")
+  primaryColor  String   @default("#FF6D5A")
+  updatedAt     DateTime @updatedAt @db.Timestamptz(3)
+}
+
+// ---------------------------------------------------------------------------
+// Executions
+// ---------------------------------------------------------------------------
+
+model Execution {
+  id                String          @id @default(cuid())
+  workflowId        String
+  workflow          Workflow        @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  workflowVersionId String
+  workflowVersion   WorkflowVersion @relation(fields: [workflowVersionId], references: [id], onDelete: Restrict)
+  status            ExecutionStatus @default(QUEUED)
+  triggerType       TriggerType
+  triggerNodeId     String
+  /// Unique key preventing duplicate executions (scheduled slot, manual request id, retry of X).
+  idempotencyKey    String          @unique
+  input             Json?
+  scheduledAt       DateTime?       @db.Timestamptz(3)
+  startedAt         DateTime?       @db.Timestamptz(3)
+  completedAt       DateTime?       @db.Timestamptz(3)
+  /// Duration in milliseconds.
+  duration          Int?
+  errorMessage      String?
+  failedNodeId      String?
+  estimatedCost     Float           @default(0)
+  retryOfId         String?
+  retryOf           Execution?      @relation("Retries", fields: [retryOfId], references: [id], onDelete: SetNull)
+  retries           Execution[]     @relation("Retries")
+  cancelRequested   Boolean         @default(false)
+  isDemo            Boolean         @default(false)
+  createdById       String?
+  createdAt         DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime        @updatedAt @db.Timestamptz(3)
+
+  nodes             NodeExecution[]
+  logs              ExecutionLog[]
+  apiUsage          ApiUsage[]
+  video             GeneratedVideo?
+  youtubeUploads    YouTubeUpload[]
+  approvals         ApprovalRequest[]
+  providerOps       ProviderOperation[]
+  mediaAssets       MediaAsset[]
+
+  @@index([workflowId, createdAt])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model NodeExecution {
+  id           String     @id @default(cuid())
+  executionId  String
+  execution    Execution  @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  nodeId       String
+  nodeType     String
+  status       NodeStatus @default(PENDING)
+  input        Json?
+  output       Json?
+  attempt      Int        @default(0)
+  progress     Float?
+  startedAt    DateTime?  @db.Timestamptz(3)
+  completedAt  DateTime?  @db.Timestamptz(3)
+  durationMs   Int?
+  errorMessage String?
+  errorKind    String?
+  /// Set when the output was reused from a previous execution's checkpoint.
+  reusedFromId String?
+  createdAt    DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime   @updatedAt @db.Timestamptz(3)
+
+  logs ExecutionLog[]
+
+  @@unique([executionId, nodeId])
+  @@index([executionId, status])
+}
+
+model ExecutionLog {
+  id              String         @id @default(cuid())
+  executionId     String
+  execution       Execution      @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  nodeExecutionId String?
+  nodeExecution   NodeExecution? @relation(fields: [nodeExecutionId], references: [id], onDelete: SetNull)
+  nodeId          String?
+  level           LogLevel       @default(info)
+  message         String
+  metadata        Json?
+  timestamp       DateTime       @default(now()) @db.Timestamptz(3)
+
+  @@index([executionId, timestamp])
+}
+
+model ProviderOperation {
+  id           String          @id @default(cuid())
+  executionId  String
+  execution    Execution       @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  nodeId       String
+  provider     String
+  /// Stable key within the node (e.g. "scene-3-part-0") used to resume instead of resubmitting.
+  operationKey String
+  externalId   String?
+  status       OperationStatus @default(PENDING)
+  result       Json?
+  errorMessage String?
+  createdAt    DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime        @updatedAt @db.Timestamptz(3)
+
+  @@unique([executionId, nodeId, operationKey])
+}
+
+model ApprovalRequest {
+  id               String          @id @default(cuid())
+  executionId      String
+  execution        Execution       @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  nodeId           String
+  generatedVideoId String?
+  status           ApprovalStatus  @default(PENDING)
+  instructions     String?
+  /// Reviewer edits applied downstream, e.g. { title, description }.
+  overrides        Json?
+  comment          String?
+  reviewerId       String?
+  createdAt        DateTime        @default(now()) @db.Timestamptz(3)
+  decidedAt        DateTime?       @db.Timestamptz(3)
+
+  @@unique([executionId, nodeId])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// Media & publishing
+// ---------------------------------------------------------------------------
+
+model MediaAsset {
+  id              String     @id @default(cuid())
+  ownerId         String?
+  owner           User?      @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  executionId     String?
+  execution       Execution? @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  kind            MediaKind
+  /// Key within the configured storage provider (never an absolute path).
+  storageKey      String     @unique
+  originalName    String?
+  mimeType        String
+  sizeBytes       Int
+  durationSeconds Float?
+  width           Int?
+  height          Int?
+  /// generated | uploaded | stock | demo
+  source          String
+  license         String?
+  attribution     String?
+  sourceUrl       String?
+  isDemo          Boolean    @default(false)
+  createdAt       DateTime   @default(now()) @db.Timestamptz(3)
+
+  @@index([ownerId, kind])
+  @@index([executionId])
+}
+
+model GeneratedVideo {
+  id            String      @id @default(cuid())
+  executionId   String      @unique
+  execution     Execution   @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  workflowId    String
+  workflow      Workflow    @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  title         String
+  description   String
+  script        String
+  tags          Json        @default("[]")
+  videoPath     String
+  thumbnailPath String?
+  subtitlePath  String?
+  vttPath       String?
+  duration      Float
+  resolution    String
+  aspectRatio   String
+  fileSize      Int
+  status        VideoStatus @default(RENDERED)
+  isDemo        Boolean     @default(false)
+  /// Source/licensing info for clips, music and voice.
+  metadata      Json        @default("{}")
+  estimatedCost Float       @default(0)
+  createdAt     DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime    @updatedAt @db.Timestamptz(3)
+
+  uploads YouTubeUpload[]
+
+  @@index([workflowId, createdAt])
+  @@index([status])
+}
+
+model YouTubeUpload {
+  id                String            @id @default(cuid())
+  executionId       String
+  execution         Execution         @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  /// One upload record per generated video — prevents accidental duplicate uploads.
+  generatedVideoId  String            @unique
+  generatedVideo    GeneratedVideo    @relation(fields: [generatedVideoId], references: [id], onDelete: Cascade)
+  credentialId      String?
+  credential        Credential?       @relation(fields: [credentialId], references: [id], onDelete: SetNull)
+  channelId         String?
+  youtubeVideoId    String?           @unique
+  youtubeUrl        String?
+  /// Encrypted resumable session URI (it authorises uploads, so it is treated as a secret).
+  uploadSession     String?
+  sessionCreatedAt  DateTime?         @db.Timestamptz(3)
+  bytesUploaded     BigInt            @default(0)
+  totalBytes        BigInt            @default(0)
+  privacyStatus     String            @default("private")
+  uploadStatus      UploadStatus      @default(PENDING)
+  publicationStatus PublicationStatus @default(NOT_PUBLISHED)
+  processingStatus  String?
+  thumbnailStatus   String?
+  requestedTitle    String?
+  errorMessage      String?
+  attempts          Int               @default(0)
+  isSimulated       Boolean           @default(false)
+  uploadedAt        DateTime?         @db.Timestamptz(3)
+  createdAt         DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime          @updatedAt @db.Timestamptz(3)
+
+  @@index([uploadStatus])
+}
+
+// ---------------------------------------------------------------------------
+// Usage, audit, notifications, config
+// ---------------------------------------------------------------------------
+
+model ApiUsage {
+  id               String     @id @default(cuid())
+  executionId      String?
+  execution        Execution? @relation(fields: [executionId], references: [id], onDelete: SetNull)
+  nodeId           String?
+  provider         String
+  operation        String
+  inputTokens      Int?
+  outputTokens     Int?
+  characters       Int?
+  generatedSeconds Float?
+  requests         Int        @default(1)
+  estimatedCost    Float      @default(0)
+  currency         String     @default("USD")
+  isDemo           Boolean    @default(false)
+  createdAt        DateTime   @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@index([provider, createdAt])
+  @@index([executionId])
+}
+
+model AuditLog {
+  id           String   @id @default(cuid())
+  userId       String?
+  user         User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action       String
+  resourceType String
+  resourceId   String?
+  metadata     Json?
+  ip           String?
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@index([resourceType, resourceId])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String?
+  user      User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  level     LogLevel  @default(info)
+  title     String
+  message   String
+  link      String?
+  readAt    DateTime? @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([userId, readAt])
+  @@index([createdAt])
+}
+
+/// Key/value runtime configuration: "mode" (demo/real), "pricing", "budget".
+model SystemConfig {
+  key         String   @id
+  value       Json
+  updatedById String?
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+}

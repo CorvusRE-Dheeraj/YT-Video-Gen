@@ -1,0 +1,92 @@
+# Full stack: PostgreSQL, Redis, API, worker and web (nginx).
+#   cp .env.example .env   # then set AUTH_SECRET and ENCRYPTION_KEY to random values
+#   docker compose up --build
+# Open http://localhost:8080
+#
+# Values below override .env so containers talk to each other by service name.
+
+x-api-env: &api-env
+  DATABASE_URL: postgresql://studio:${POSTGRES_PASSWORD:-studio}@postgres:5432/studio?schema=public
+  REDIS_URL: redis://redis:6379
+  QUEUE_DRIVER: bullmq
+  FRONTEND_URL: ${PUBLIC_URL:-http://localhost:8080}
+  API_URL: ${PUBLIC_URL:-http://localhost:8080}
+  TRUST_PROXY: 'true'
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: studio
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-studio}
+      POSTGRES_DB: studio
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U studio -d studio']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # BullMQ requires noeviction; AOF keeps queued jobs across restarts.
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    env_file: .env
+    environment:
+      <<: *api-env
+    volumes:
+      - media:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    command: ['node', 'apps/api/dist/worker.js']
+    env_file: .env
+    environment:
+      <<: *api-env
+    volumes:
+      - media:/data
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    ports:
+      - '${WEB_PORT:-8080}:80'
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  media:

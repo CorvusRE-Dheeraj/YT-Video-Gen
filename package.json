@@ -1,0 +1,60 @@
+{
+  "name": "ai-workflow-automation-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI Workflow Automation Studio - visual workflow builder and execution engine for AI video generation and publishing",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "services:db": "tsx scripts/dev-postgres.ts",
+    "dev": "concurrently -n api,worker,web -c blue,magenta,green \"npm run dev -w @studio/api\" \"npm run dev:worker -w @studio/api\" \"npm run dev -w @studio/web\"",
+    "dev:api": "npm run dev -w @studio/api",
+    "dev:worker": "npm run dev:worker -w @studio/api",
+    "dev:web": "npm run dev -w @studio/web",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate dev",
+    "db:deploy": "prisma migrate deploy",
+    "db:seed": "prisma db seed",
+    "db:studio": "prisma studio",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "test:e2e": "playwright test",
+    "build": "npm run build -w @studio/api && npm run build -w @studio/web",
+    "start": "npm run start -w @studio/api",
+    "start:worker": "npm run start:worker -w @studio/api",
+    "check:env": "tsx scripts/check-env.ts"
+  },
+  "prisma": {
+    "seed": "tsx prisma/seed.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "@playwright/test": "^1.55.0",
+    "@types/node": "^22.18.0",
+    "@types/supertest": "^6.0.3",
+    "concurrently": "^9.2.0",
+    "embedded-postgres": "^17.12.0-beta.19",
+    "eslint": "^9.39.0",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "globals": "^16.4.0",
+    "prettier": "^3.6.0",
+    "prisma": "^6.19.0",
+    "supertest": "^7.1.4",
+    "tsup": "^8.5.0",
+    "tsx": "^4.20.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.44.0",
+    "vitest": "^3.2.4"
+  }
+}

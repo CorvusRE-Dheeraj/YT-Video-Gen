@@ -1,0 +1,294 @@
+@import 'tailwindcss';
+@import '@xyflow/react/dist/style.css';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Design tokens. Dark is the default theme. */
+:root,
+.dark {
+  --bg: #141415;
+  --surface: #1d1d20;
+  --surface-2: #26262a;
+  --surface-3: #303035;
+  --sidebar: #18181a;
+  --canvas: #19191b;
+  --line: #2f2f34;
+  --line-strong: #46464d;
+  --fg: #ededef;
+  --muted: #a3a3ab;
+  --faint: #7d7d86;
+  --grid-dot: #3a3a40;
+  --node-bg: #232327;
+  --node-shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 6px 18px rgb(0 0 0 / 0.28);
+  --card-shadow: 0 1px 2px rgb(0 0 0 / 0.35);
+  --edge: #5a5a63;
+  --accent: #ff6d5a;
+  --accent-hover: #ff8473;
+  --accent-fg: #141414;
+  --success: #3dd68c;
+  --danger: #f0524f;
+  --warning: #f5a524;
+  --info: #4c9aff;
+  --waiting: #a78bfa;
+  --grid: #262628;
+  /* Chart palette (validated for CVD separation on the dark surface; stack order: ok, other, failed) */
+  --chart-ok: #0aac23;
+  --chart-blue: #338ced;
+  --chart-orange: #e76624;
+  --chart-fail: #eb6263;
+  --chart-axis: #8a8a90;
+  color-scheme: dark;
+}
+
+.light {
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --surface-2: #f2f3f5;
+  --surface-3: #e6e8ec;
+  --sidebar: #fbfbfc;
+  --canvas: #f5f6f8;
+  --line: #e1e3e8;
+  --line-strong: #c4c8d0;
+  --fg: #16181d;
+  --muted: #555a64;
+  --faint: #6f747e;
+  --grid-dot: #c9ccd3;
+  --node-bg: #ffffff;
+  --node-shadow: 0 1px 2px rgb(16 24 40 / 0.06), 0 6px 16px rgb(16 24 40 / 0.08);
+  --card-shadow: 0 1px 2px rgb(16 24 40 / 0.05);
+  --edge: #a3a8b3;
+  --accent: #e0503d;
+  --accent-hover: #ea5a47;
+  --accent-fg: #ffffff;
+  --success: #0e8a4f;
+  --danger: #d02b28;
+  --warning: #9a5f00;
+  --info: #2468cc;
+  --waiting: #7051d6;
+  --grid: #e4e6ea;
+  --chart-ok: #008a17;
+  --chart-blue: #257de0;
+  --chart-orange: #f47230;
+  --chart-fail: #ec4647;
+  --chart-axis: #6b6b72;
+  color-scheme: light;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-sidebar: var(--sidebar);
+  --color-canvas: var(--canvas);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-success: var(--success);
+  --color-danger: var(--danger);
+  --color-warning: var(--warning);
+  --color-info: var(--info);
+  --color-waiting: var(--waiting);
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  border-color: var(--line);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Thin scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+/* React Flow theming */
+.react-flow,
+.react-flow.dark,
+.react-flow.light {
+  --xy-background-color: var(--canvas);
+  --xy-node-background-color: transparent;
+  --xy-node-border: none;
+  --xy-edge-stroke: var(--edge);
+  --xy-edge-stroke-selected: var(--accent);
+  --xy-connectionline-stroke: var(--accent);
+  --xy-connectionline-stroke-width: 2.5;
+  --xy-minimap-background-color: var(--surface);
+  --xy-minimap-mask-background-color: color-mix(in srgb, var(--canvas) 72%, transparent);
+  --xy-minimap-mask-stroke-color: var(--accent);
+  --xy-minimap-mask-stroke-width: 2;
+  --xy-attribution-background-color: transparent;
+  --xy-selection-background-color: color-mix(in srgb, var(--accent) 8%, transparent);
+  --xy-selection-border: 1px dashed var(--accent);
+}
+.react-flow__minimap {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: var(--node-shadow);
+}
+
+/* Edges: orthogonal paths with rounded corners (see StudioEdge). */
+.react-flow__edge-path {
+  stroke-width: 2;
+  stroke-linecap: round;
+  transition: stroke 0.2s;
+}
+.react-flow__edge:hover .react-flow__edge-path {
+  stroke: color-mix(in srgb, var(--accent) 70%, var(--edge));
+}
+.react-flow__edge.selected .react-flow__edge-path {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+.studio-edge--done .react-flow__edge-path {
+  stroke: var(--success);
+}
+.studio-edge--failed .react-flow__edge-path {
+  stroke: var(--danger);
+}
+.studio-edge--skipped .react-flow__edge-path {
+  stroke-dasharray: 4 6;
+  opacity: 0.6;
+}
+.studio-edge--active .react-flow__edge-path {
+  stroke: var(--info);
+  stroke-width: 2.5;
+  stroke-dasharray: 8 6;
+  animation: edge-flow 0.6s linear infinite;
+}
+.studio-edge__arrow {
+  stroke: var(--edge);
+  transition: stroke 0.2s;
+}
+.react-flow__edge:hover .studio-edge__arrow {
+  stroke: color-mix(in srgb, var(--accent) 70%, var(--edge));
+}
+.react-flow__edge.selected .studio-edge__arrow {
+  stroke: var(--accent);
+}
+.studio-edge--done .studio-edge__arrow {
+  stroke: var(--success);
+}
+.studio-edge--failed .studio-edge__arrow {
+  stroke: var(--danger);
+}
+.studio-edge--active .studio-edge__arrow {
+  stroke: var(--info);
+}
+.studio-edge--skipped .studio-edge__arrow {
+  opacity: 0.6;
+}
+.studio-edge__pulse {
+  fill: var(--info);
+  filter: drop-shadow(0 0 4px var(--info));
+}
+@keyframes edge-flow {
+  to {
+    stroke-dashoffset: -14;
+  }
+}
+
+/* Edge labels and the delete button stay clickable above nodes. */
+.react-flow__edgelabel-renderer {
+  z-index: 1002;
+}
+
+/* Handles */
+.react-flow__handle {
+  width: 12px;
+  height: 12px;
+  background: var(--node-bg);
+  border: 2px solid var(--edge);
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    transform 0.15s;
+}
+.react-flow__handle:hover,
+.react-flow__handle.connectingfrom,
+.react-flow__handle.connectingto.valid {
+  background: var(--accent);
+  border-color: var(--accent);
+  transform: translate(var(--handle-tx, 0), -50%) scale(1.25);
+}
+.react-flow__handle-left {
+  --handle-tx: -50%;
+}
+.react-flow__handle-right {
+  --handle-tx: 50%;
+}
+
+@keyframes pulse-ring {
+  0% {
+    box-shadow:
+      var(--node-shadow),
+      0 0 0 0 color-mix(in srgb, var(--info) 55%, transparent);
+  }
+  100% {
+    box-shadow:
+      var(--node-shadow),
+      0 0 0 12px transparent;
+  }
+}
+.node-running {
+  animation: pulse-ring 1.4s ease-out infinite;
+}
+@keyframes pulse-ring-warning {
+  0% {
+    box-shadow:
+      var(--node-shadow),
+      0 0 0 0 color-mix(in srgb, var(--warning) 55%, transparent);
+  }
+  100% {
+    box-shadow:
+      var(--node-shadow),
+      0 0 0 12px transparent;
+  }
+}
+.node-attention {
+  animation: pulse-ring-warning 1.8s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .node-running,
+  .node-attention,
+  .studio-edge--active .react-flow__edge-path {
+    animation: none;
+  }
+  .studio-edge__pulse {
+    display: none;
+  }
+  * {
+    transition: none !important;
+  }
+}

@@ -1,0 +1,41 @@
+# dependencies
+node_modules/
+
+# builds
+dist/
+build/
+*.tsbuildinfo
+coverage/
+
+# environment & secrets — never commit real credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+service-account*.json
+credentials*.json
+
+# local runtime data
+.local/
+storage/*
+!storage/.gitkeep
+tmp/
+
+# test artifacts
+playwright-report/
+test-results/
+tests/e2e/.auth/
+
+# logs
+*.log
+npm-debug.log*
+
+# editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+# local Claude Code tool permissions (machine-specific paths)
+.claude/
