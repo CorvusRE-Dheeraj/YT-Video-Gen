@@ -7,6 +7,7 @@ import { logger } from './lib/logger.js';
 import { prisma as getPrisma } from './lib/prisma.js';
 import { BullDispatcher, type Dispatcher, InlineDispatcher } from './queues/dispatcher.js';
 import { Encryptor } from './security/crypto.js';
+import { PiperService } from './services/piper.js';
 
 /** Dependency container shared by the API process, workers and tests. */
 export interface AppContext {
@@ -18,6 +19,8 @@ export interface AppContext {
   dispatcher: Dispatcher;
   /** Absolute directory for temporary per-node working files. */
   workDir: string;
+  /** Local Piper text-to-speech (free, offline). */
+  piper: PiperService;
 }
 
 /** Resolve paths relative to the monorepo root (two levels above apps/api). */
@@ -40,6 +43,20 @@ export function createStorage(e: Env): StorageProvider {
   return new LocalStorageProvider(repoPath(e.STORAGE_LOCAL_ROOT));
 }
 
+export function createPiperService(e: Env): PiperService {
+  const home = repoPath(e.PIPER_HOME);
+  return new PiperService({
+    enabled: e.PIPER_ENABLED,
+    home,
+    modelsDir: e.PIPER_MODELS_DIR ? repoPath(e.PIPER_MODELS_DIR) : path.join(home, 'models'),
+    executable: e.PIPER_EXECUTABLE ? repoPath(e.PIPER_EXECUTABLE) : '',
+    defaultVoice: e.PIPER_DEFAULT_VOICE,
+    timeoutMs: e.PIPER_TIMEOUT_MS,
+    maxConcurrent: e.PIPER_MAX_CONCURRENT_JOBS,
+    maxChars: e.PIPER_MAX_CHARS,
+  });
+}
+
 let current: AppContext | undefined;
 
 export function createContext(overrides: Partial<AppContext> = {}): AppContext {
@@ -53,6 +70,7 @@ export function createContext(overrides: Partial<AppContext> = {}): AppContext {
     events: overrides.events ?? (inline ? new LocalEventBus() : new RedisEventBus(e.REDIS_URL)),
     dispatcher: overrides.dispatcher ?? (inline ? new InlineDispatcher() : new BullDispatcher(e.REDIS_URL)),
     workDir: overrides.workDir ?? repoPath(e.WORK_DIR),
+    piper: overrides.piper ?? createPiperService(e),
   };
   current = ctx;
   logger.debug({ queue: e.QUEUE_DRIVER, storage: ctx.storage.name }, 'context created');

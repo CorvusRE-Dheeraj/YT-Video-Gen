@@ -1,10 +1,14 @@
+import { rm } from 'node:fs/promises';
 import { Router } from 'express';
 import {
+  PIPER_PINNED_VERSION,
+  PIPER_VOICE_CATALOG,
   GeminiContentProvider,
   YouTubeClient,
   buildAuthUrl,
   createOAuthState,
   createPkcePair,
+  describeOAuthError,
   exchangeCode,
   revokeToken,
 } from '@studio/provider-adapters';
@@ -26,7 +30,11 @@ import {
   updateCredential,
   youtubeAccessToken,
 } from '../services/credentials.js';
-import { getMode } from '../services/system-config.js';
+import { GEMINI_FREE_TIER_MODELS, cachedGeminiModels, discoverGeminiModels } from '../services/gemini-models.js';
+import { wikimediaContactConfigured } from '../services/media-library.js';
+import { PREVIEW_MAX_CHARS } from '../services/piper.js';
+import { getMode, getPiperTests, recordPiperTest } from '../services/system-config.js';
+import { probe } from '../media/ffmpeg.js';
 
 const PROVIDERS = [
   {
@@ -72,6 +80,13 @@ const PROVIDERS = [
     credentialProvider: 'pexels',
     description: 'Free-to-use licensed stock videos and photos (Pexels License).',
   },
+  {
+    id: 'pixabay',
+    name: 'Pixabay stock media',
+    credentialProvider: 'pixabay',
+    description:
+      'Free stock videos and photos (Pixabay Content License), found from each scene description. Searches are cached for 24 hours and rate limited; runs only when started by a person unless automated use is permitted in Settings.',
+  },
 ] as const;
 
 const OAUTH_STATE_TTL_MS = 10 * 60_000;
@@ -86,6 +101,8 @@ export function integrationsRouter(app: AppContext): Router {
       demoMode: mode.demoMode,
       storage: { provider: app.env.STORAGE_PROVIDER, bucket: app.env.STORAGE_BUCKET || null },
       oauthConfigured: googleOAuthConfigured(app.env),
+      // Wikimedia Commons needs no key; only contact details for the User-Agent (never returned here).
+      wikimedia: { contactConfigured: wikimediaContactConfigured(app.env.WIKIMEDIA_CONTACT) },
       items: PROVIDERS.map((p) => {
         const matching = creds.filter((c) => c.provider === p.credentialProvider);
         const lastOk = matching
@@ -140,6 +157,27 @@ export function integrationsRouter(app: AppContext): Router {
     }
   });
 
+  /**
+   * Gemini models available to a saved API key (models.list; no tokens consumed). Without `refresh` only the
+   * 24-hour cache is read (no request). Each entry says whether the model has verified free-tier access,
+   * which is what the node's fallback list accepts.
+   */
+  r.post('/gemini/models', requireRole('EDITOR'), async (req, res) => {
+    const body = parse(z.object({ credentialId: z.string().min(1).max(64), refresh: z.boolean().default(false) }), req.body ?? {});
+    const cred = await loadOwnedCredential(app, body.credentialId, user(req).id);
+    if (cred.provider !== 'gemini') throw new StudioError('validation', 'Choose a Gemini API key credential');
+    if (!body.refresh) {
+      return res.json({ ok: true, freeTierModels: GEMINI_FREE_TIER_MODELS, discovery: await cachedGeminiModels(app, cred.id) });
+    }
+    try {
+      const provider = new GeminiContentProvider(decryptCredential<'gemini'>(app, cred).apiKey);
+      const discovery = await discoverGeminiModels(app, cred.id, () => provider.listModels(), { refresh: true });
+      res.json({ ok: true, freeTierModels: GEMINI_FREE_TIER_MODELS, discovery });
+    } catch (err) {
+      res.json({ ok: false, message: toStudioError(err).message, freeTierModels: GEMINI_FREE_TIER_MODELS, discovery: null });
+    }
+  });
+
   /** Start Google OAuth (authorization code + PKCE). Returns the consent URL. */
   r.get('/youtube/connect', requireRole('EDITOR'), async (req, res) => {
     if (!googleOAuthConfigured(app.env))
@@ -191,7 +229,7 @@ export function integrationsRouter(app: AppContext): Router {
     // The SameSite=Strict session cookie is not sent on this cross-site redirect, so the
     // high-entropy, single-use, user-bound state is the authorisation for this callback.
     if (req.user && req.user.id !== stateRow.userId) return done('error', 'Please sign in with the account that started the connection');
-    if (q.data.error || !q.data.code) return done('error', q.data.error === 'access_denied' ? 'Access was denied' : 'Authorization failed');
+    if (q.data.error || !q.data.code) return done('error', describeOAuthError(q.data.error));
     try {
       const verifier = app.encryptor.decrypt(stateRow.encryptedCodeVerifier, 'oauth');
       const tokens = await exchangeCode(
@@ -206,11 +244,23 @@ export function integrationsRouter(app: AppContext): Router {
         );
       const granted = tokens.scope.split(' ');
       if (!granted.includes('https://www.googleapis.com/auth/youtube.upload'))
-        return done('error', 'The YouTube upload permission was not granted');
+        return done(
+          'error',
+          'The "upload videos" permission was not granted. Click Connect again and tick every YouTube checkbox on the Google consent screen.',
+        );
+      if (!granted.includes('https://www.googleapis.com/auth/youtube.readonly'))
+        return done(
+          'error',
+          'The "view your YouTube account" permission was not granted. It is needed to confirm the channel and reconcile uploads.',
+        );
       const client = new YouTubeClient(async () => tokens.access_token);
       const channels = await client.getMyChannels();
       const channel = channels[0];
-      if (!channel) return done('error', 'This Google account has no YouTube channel');
+      if (!channel)
+        return done(
+          'error',
+          'This Google account has no YouTube channel. Create one at youtube.com (or pick the brand account that owns it) and connect again.',
+        );
       const data = {
         refreshToken: tokens.refresh_token,
         accessToken: tokens.access_token,
@@ -302,5 +352,270 @@ export function integrationsRouter(app: AppContext): Router {
     res.json({ id: updated.id, metadata: updated.metadata });
   });
 
+  // ---------------------------------------------------------------- Piper TTS (local, free)
+
+  r.get('/piper/status', requireRole('VIEWER'), async (_req, res) => {
+    res.json(await piperStatus(app));
+  });
+
+  r.get('/piper/voices', requireRole('VIEWER'), async (_req, res) => {
+    const installed = await app.piper.listVoices();
+    res.json({
+      defaultVoice: app.piper.defaultVoice,
+      installed,
+      catalog: PIPER_VOICE_CATALOG.map((v) => ({ ...v, installed: installed.some((i) => i.id === v.id && i.status === 'ok') })),
+    });
+  });
+
+  /** Installation check (runtime + model files) or a real local synthesis validated with FFprobe. */
+  r.post('/piper/test', requireRole('EDITOR'), async (req, res) => {
+    const body = parse(
+      z.object({ mode: z.enum(['installation', 'voice']), voiceId: z.string().max(80).optional() }).strict(),
+      req.body ?? {},
+    );
+    const u = user(req);
+    if (body.mode === 'installation') {
+      const result = await piperInstallationCheck(app);
+      await recordPiperTest(
+        app,
+        {
+          at: new Date().toISOString(),
+          ok: result.ok,
+          kind: 'installation',
+          voiceId: null,
+          message: result.message,
+          durationSeconds: null,
+          synthesized: false,
+        },
+        u.id,
+      );
+      return res.json(result);
+    }
+    const voiceId = body.voiceId || app.piper.defaultVoice;
+    const file = app.piper.testFile();
+    try {
+      const out = await app.piper.synthesize({
+        text: 'This is a Piper text-to-speech test. The voice is generated locally, without any paid cloud service.',
+        voiceId,
+        speakingRate: 1,
+        sentenceSilence: 0.2,
+        volume: 1,
+        outFile: file,
+      });
+      const info = await probe(file);
+      if (!info.audio || info.durationSeconds <= 0)
+        throw new StudioError('validation', 'FFprobe found no audio stream in the Piper output');
+      const message = `Synthesised ${info.durationSeconds.toFixed(2)} s of speech with ${out.voiceId} (${info.audio.sampleRate} Hz, ${info.audio.channels} ch, ${info.audio.codec}) in ${(out.elapsedMs / 1000).toFixed(1)} s`;
+      await recordPiperTest(
+        app,
+        {
+          at: new Date().toISOString(),
+          ok: true,
+          kind: 'voice',
+          voiceId: out.voiceId,
+          message,
+          durationSeconds: info.durationSeconds,
+          synthesized: true,
+        },
+        u.id,
+      );
+      res.json({ ok: true, message, durationSeconds: info.durationSeconds, sampleRate: info.audio.sampleRate, elapsedMs: out.elapsedMs });
+    } catch (err) {
+      const e = toStudioError(err);
+      await recordPiperTest(
+        app,
+        {
+          at: new Date().toISOString(),
+          ok: false,
+          kind: 'voice',
+          voiceId,
+          message: e.message.slice(0, 500),
+          durationSeconds: null,
+          synthesized: false,
+        },
+        u.id,
+      );
+      res.json({ ok: false, message: e.message });
+    } finally {
+      await rm(file, { force: true }).catch(() => undefined);
+    }
+  });
+
+  r.post('/piper/preview', requireRole('EDITOR'), async (req, res) => {
+    const body = parse(
+      z
+        .object({
+          voiceId: z.string().max(80).optional(),
+          text: z.string().trim().min(1).max(PREVIEW_MAX_CHARS).default(DEFAULT_PREVIEW_TEXT),
+          speakingRate: z.number().min(0.5).max(2).default(1),
+          sentenceSilence: z.number().min(0).max(2).default(0.2),
+          voiceVolume: z.number().min(0.1).max(3).default(1),
+        })
+        .strict(),
+      req.body ?? {},
+    );
+    const u = user(req);
+    const preview = await app.piper.createPreview(u.id, {
+      text: body.text,
+      voiceId: body.voiceId || app.piper.defaultVoice,
+      speakingRate: body.speakingRate,
+      sentenceSilence: body.sentenceSilence,
+      volume: body.voiceVolume,
+    });
+    await recordPiperTest(
+      app,
+      {
+        at: new Date().toISOString(),
+        ok: true,
+        kind: 'preview',
+        voiceId: preview.voiceId,
+        message: `Preview: ${preview.durationSeconds.toFixed(2)} s with ${preview.voiceId}`,
+        durationSeconds: preview.durationSeconds,
+        synthesized: true,
+      },
+      u.id,
+    );
+    res.json({ ...preview, url: `/api/integrations/piper/preview/${preview.id}` });
+  });
+
+  /** Preview audio for its owner only; ids are random and expire after 15 minutes. */
+  r.get('/piper/preview/:id', requireRole('VIEWER'), async (req, res) => {
+    const file = app.piper.previewFile(user(req).id, param(req, 'id'));
+    if (!file) throw new StudioError('not_found', 'Preview not found or expired');
+    const download = req.query.download === '1';
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Cache-Control', 'private, max-age=900');
+    res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="piper-preview.wav"`);
+    res.sendFile(file, { dotfiles: 'allow' });
+  });
+
+  /** Download a voice from the official catalogue (huggingface.co/rhasspy/piper-voices), verified by size and MD5. */
+  r.post('/piper/voices/install', requireRole('ADMIN'), async (req, res) => {
+    const body = parse(z.object({ voiceId: z.string().max(80) }).strict(), req.body ?? {});
+    const u = user(req);
+    const result = await app.piper.installVoice(body.voiceId);
+    await audit(app, {
+      userId: u.id,
+      action: 'integration.piper.voice_install',
+      resourceType: 'piper_voice',
+      resourceId: body.voiceId,
+      metadata: { downloadedBytes: result.downloadedBytes, alreadyInstalled: result.alreadyInstalled },
+    });
+    res.json(result);
+  });
+
+  r.delete('/piper/voices/:id', requireRole('ADMIN'), async (req, res) => {
+    const id = param(req, 'id');
+    const u = user(req);
+    await app.piper.removeVoice(id);
+    await audit(app, { userId: u.id, action: 'integration.piper.voice_remove', resourceType: 'piper_voice', resourceId: id });
+    res.status(204).end();
+  });
+
   return r;
+}
+
+export const DEFAULT_PREVIEW_TEXT =
+  'Welcome to AI Workflow Studio. This voiceover is generated locally using Piper text-to-speech, without any paid cloud API.';
+
+async function piperInstallationCheck(app: AppContext) {
+  const checks: { name: string; ok: boolean; detail: string }[] = [];
+  const piper = app.piper;
+  checks.push({ name: 'Enabled', ok: piper.enabled, detail: piper.enabled ? 'PIPER_ENABLED=true' : 'PIPER_ENABLED=false' });
+  const source = piper.runtimeSource();
+  checks.push({
+    name: 'Runtime',
+    ok: source !== 'none',
+    detail: source === 'none' ? 'Piper is not installed — run "npm run setup:piper"' : `Found (${source})`,
+  });
+  const version = source === 'none' ? null : await piper.version(true);
+  checks.push({
+    name: 'Version',
+    ok: Boolean(version),
+    detail: version
+      ? version === PIPER_PINNED_VERSION
+        ? `piper ${version} (pinned version)`
+        : `piper ${version} (pinned version is ${PIPER_PINNED_VERSION})`
+      : 'Could not run "piper --version"',
+  });
+  const voices = await piper.listVoices();
+  const valid = voices.filter((v) => v.status === 'ok');
+  checks.push({
+    name: 'Voice models',
+    ok: valid.length > 0,
+    detail: valid.length ? `${valid.length} installed (${valid.map((v) => v.id).join(', ')})` : 'No voice model installed',
+  });
+  for (const v of voices.filter((x) => x.status !== 'ok'))
+    checks.push({ name: `Voice ${v.id}`, ok: false, detail: v.problem ?? 'invalid' });
+  const def = voices.find((v) => v.id === piper.defaultVoice);
+  checks.push({
+    name: 'Default voice',
+    ok: def?.status === 'ok',
+    detail: def
+      ? def.status === 'ok'
+        ? piper.defaultVoice
+        : `${piper.defaultVoice}: ${def.problem}`
+      : `${piper.defaultVoice} is not installed`,
+  });
+  const ok = checks.every((c) => c.ok);
+  return {
+    ok,
+    checks,
+    message: ok
+      ? 'Piper runtime and voice files are in place. Use "Test voice" to synthesise real audio.'
+      : checks.find((c) => !c.ok)!.detail,
+  };
+}
+
+export async function piperStatus(app: AppContext) {
+  const piper = app.piper;
+  const source = piper.runtimeSource();
+  const [version, voices, tests] = await Promise.all([
+    source === 'none' ? Promise.resolve(null) : piper.version(),
+    piper.listVoices(),
+    getPiperTests(app),
+  ]);
+  const valid = voices.filter((v) => v.status === 'ok');
+  const lastSynthesis = tests.voice;
+  const state = !piper.enabled
+    ? 'disabled'
+    : source === 'none'
+      ? 'not_installed'
+      : valid.length === 0
+        ? 'no_voices'
+        : lastSynthesis?.ok && lastSynthesis.synthesized
+          ? 'connected'
+          : lastSynthesis && !lastSynthesis.ok
+            ? 'error'
+            : 'untested';
+  return {
+    provider: 'Piper TTS',
+    type: 'Local text-to-speech',
+    cost: 'Free local inference — $0.00 external API cost (uses your own CPU and electricity)',
+    apiKeyRequired: false,
+    billingRequired: false,
+    internetRequiredForSynthesis: false,
+    enabled: piper.enabled,
+    state,
+    installed: source !== 'none',
+    runtimeSource: source,
+    version,
+    pinnedVersion: PIPER_PINNED_VERSION,
+    voicesInstalled: valid.length,
+    voiceIds: valid.map((v) => v.id),
+    defaultVoice: piper.defaultVoice,
+    defaultVoiceInstalled: valid.some((v) => v.id === piper.defaultVoice),
+    lastTest: lastSynthesis,
+    lastSuccessfulTestAt: lastSynthesis?.ok ? lastSynthesis.at : null,
+    lastInstallationCheck: tests.installation,
+    limits: {
+      maxCharsPerScene: piper.maxChars,
+      previewMaxChars: Math.min(PREVIEW_MAX_CHARS, piper.maxChars),
+      timeoutMs: piper.opts.timeoutMs,
+      maxConcurrentJobs: piper.opts.maxConcurrent,
+    },
+    busy: piper.busy(),
+    setupCommand: 'npm run setup:piper',
+    setupDoc: 'docs/piper-tts-setup.md',
+  };
 }

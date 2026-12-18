@@ -33,7 +33,9 @@
     "build": "npm run build -w @studio/api && npm run build -w @studio/web",
     "start": "npm run start -w @studio/api",
     "start:worker": "npm run start:worker -w @studio/api",
-    "check:env": "tsx scripts/check-env.ts"
+    "check:env": "tsx scripts/check-env.ts",
+    "setup:piper": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-piper.ps1",
+    "test:piper": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-piper.ps1"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

@@ -3,7 +3,7 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Design tokens. Dark is the default theme. */
+/* Design tokens. Light is the default theme (html.light); dark is optional. */
 :root,
 .dark {
   --bg: #141415;
@@ -40,30 +40,31 @@
   color-scheme: dark;
 }
 
+/* Light theme (default): the studio palette. */
 .light {
-  --bg: #f3f4f6;
+  --bg: #f2f3f5;
   --surface: #ffffff;
-  --surface-2: #f2f3f5;
-  --surface-3: #e6e8ec;
-  --sidebar: #fbfbfc;
+  --surface-2: #eff0f1;
+  --surface-3: #e5e7ea;
+  --sidebar: #fafafa;
   --canvas: #f5f6f8;
-  --line: #e1e3e8;
-  --line-strong: #c4c8d0;
-  --fg: #16181d;
-  --muted: #555a64;
-  --faint: #6f747e;
+  --line: #dfe1e4;
+  --line-strong: #c4c8ce;
+  --fg: #202326;
+  --muted: #62676d;
+  --faint: #6f747a;
   --grid-dot: #c9ccd3;
   --node-bg: #ffffff;
   --node-shadow: 0 1px 2px rgb(16 24 40 / 0.06), 0 6px 16px rgb(16 24 40 / 0.08);
-  --card-shadow: 0 1px 2px rgb(16 24 40 / 0.05);
+  --card-shadow: 0 1px 2px rgb(16 24 40 / 0.05), 0 1px 3px rgb(16 24 40 / 0.04);
   --edge: #a3a8b3;
-  --accent: #e0503d;
-  --accent-hover: #ea5a47;
+  --accent: #e54d3d;
+  --accent-hover: #cf4032;
   --accent-fg: #ffffff;
-  --success: #0e8a4f;
-  --danger: #d02b28;
-  --warning: #9a5f00;
-  --info: #2468cc;
+  --success: #138446;
+  --danger: #dc3545;
+  --warning: #d97706;
+  --info: #287bd9;
   --waiting: #7051d6;
   --grid: #e4e6ea;
   --chart-ok: #008a17;

@@ -1,5 +1,5 @@
 import { Handle, NodeToolbar, Position, type NodeProps } from '@xyflow/react';
-import { getNodeDefinition, type NodeCategory } from '@studio/node-registry';
+import { credentialSpecFor, getNodeDefinition, type NodeCategory } from '@studio/node-registry';
 import type { NodeStatus } from '@studio/shared';
 import {
   AlertCircle,
@@ -8,10 +8,13 @@ import {
   Clock,
   Copy,
   Hand,
+  Hourglass,
   KeyRound,
+  LifeBuoy,
   Loader2,
   PauseCircle,
   Power,
+  RotateCw,
   SkipForward,
   Trash2,
   XCircle,
@@ -24,19 +27,34 @@ import { CATEGORY_COLORS, NodeIcon } from '../components/node-icon';
 import { cn, formatDuration } from '../lib/format';
 import { useEditor, type RunState, type StudioNode } from './store';
 
-/** What a node shows. APPROVAL = an approval node waiting for a human decision. */
-export type NodeDisplayStatus = NodeStatus | 'APPROVAL';
+/**
+ * What a node shows. APPROVAL = an approval node waiting for a human decision. RETRYING /
+ * WAITING_PROVIDER = a delayed retry (transient error / provider busy). RUNNING_FALLBACK /
+ * SUCCESS_FALLBACK = substitute media was used instead of the chosen provider.
+ */
+export type NodeDisplayStatus = NodeStatus | 'APPROVAL' | 'RETRYING' | 'WAITING_PROVIDER' | 'RUNNING_FALLBACK' | 'SUCCESS_FALLBACK';
 
 export function nodeDisplayStatus(type: string | undefined, run: RunState | undefined, executionActive: boolean): NodeDisplayStatus {
   if (!run) return executionActive ? 'PENDING' : 'IDLE';
   if (run.status === 'WAITING' && type === 'logic.approval') return 'APPROVAL';
+  if (run.detail === 'waiting_for_provider' && (run.status === 'PENDING' || run.status === 'RUNNING')) return 'WAITING_PROVIDER';
+  if (run.detail === 'retrying' && run.status === 'PENDING') return 'RETRYING';
+  if (run.detail === 'using_fallback' && run.status === 'RUNNING') return 'RUNNING_FALLBACK';
+  if (run.detail === 'using_fallback' && run.status === 'SUCCESS') return 'SUCCESS_FALLBACK';
   return run.status;
 }
+
+/** Spinner/progress states (the node is actively working). */
+const ACTIVE_DISPLAY = new Set<NodeDisplayStatus>(['RUNNING', 'RUNNING_FALLBACK']);
 
 export const STATUS_META: Record<NodeDisplayStatus, { label: string; color: string; icon: LucideIcon | null }> = {
   IDLE: { label: '', color: 'var(--line-strong)', icon: null },
   PENDING: { label: 'Pending', color: 'var(--faint)', icon: Clock },
   RUNNING: { label: 'Running', color: 'var(--info)', icon: Loader2 },
+  RETRYING: { label: 'Retrying', color: 'var(--warning)', icon: RotateCw },
+  WAITING_PROVIDER: { label: 'Waiting for provider', color: 'var(--waiting)', icon: Hourglass },
+  RUNNING_FALLBACK: { label: 'Using fallback media', color: 'var(--info)', icon: Loader2 },
+  SUCCESS_FALLBACK: { label: 'Succeeded · fallback media', color: 'var(--success)', icon: LifeBuoy },
   WAITING: { label: 'Waiting', color: 'var(--waiting)', icon: PauseCircle },
   APPROVAL: { label: 'Approval required', color: 'var(--warning)', icon: Hand },
   SUCCESS: { label: 'Succeeded', color: 'var(--success)', icon: CheckCircle2 },
@@ -44,6 +62,21 @@ export const STATUS_META: Record<NodeDisplayStatus, { label: string; color: stri
   SKIPPED: { label: 'Skipped', color: 'var(--faint)', icon: SkipForward },
   CANCELLED: { label: 'Cancelled', color: 'var(--faint)', icon: Ban },
 };
+
+/** Node-specific wording: for the Gemini node a fallback is another model, not substitute media. */
+const TYPE_LABELS: Record<string, Partial<Record<NodeDisplayStatus, string>>> = {
+  'ai.gemini': {
+    RETRYING: 'Retrying Gemini',
+    RUNNING_FALLBACK: 'Using fallback model',
+    SUCCESS_FALLBACK: 'Succeeded · fallback model',
+  },
+};
+
+export function statusMeta(type: string | undefined, status: NodeDisplayStatus): { label: string; color: string; icon: LucideIcon | null } {
+  const meta = STATUS_META[status];
+  const label = type ? TYPE_LABELS[type]?.[status] : undefined;
+  return label ? { ...meta, label } : meta;
+}
 
 function ToolbarButton({
   label,
@@ -84,8 +117,8 @@ function StudioNodeViewInner({ id, type, data, selected }: NodeProps<StudioNode>
   const issue = useEditor((s) => s.issuesByNode?.[id]);
   const color = def ? CATEGORY_COLORS[def.category as NodeCategory] : '#888';
   const status = nodeDisplayStatus(type, run, executionActive);
-  const meta = STATUS_META[status];
-  const needsCredential = Boolean(def?.credential?.requiredInRealMode && !data.credentialId);
+  const meta = statusMeta(type, status);
+  const needsCredential = Boolean(def && credentialSpecFor(def, data.config)?.requiredInRealMode && !data.credentialId);
   const showFooter = status !== 'IDLE';
   const borderColor =
     status !== 'IDLE' && status !== 'PENDING'
@@ -99,7 +132,7 @@ function StudioNodeViewInner({ id, type, data, selected }: NodeProps<StudioNode>
   const isTrigger = Boolean(def?.isTrigger);
   const subtitle = data.disabled
     ? 'Disabled · data passes through'
-    : status === 'RUNNING' && run?.message
+    : ACTIVE_DISPLAY.has(status) && run?.message
       ? run.message
       : !def
         ? 'Unknown node type'
@@ -112,15 +145,16 @@ function StudioNodeViewInner({ id, type, data, selected }: NodeProps<StudioNode>
       className={cn(
         'group relative w-[240px] rounded-2xl border-[1.5px] bg-[var(--node-bg)] shadow-[var(--node-shadow)] transition-[border-color,box-shadow,opacity]',
         isTrigger && 'rounded-l-[38px]',
-        status === 'RUNNING' && 'node-running',
+        ACTIVE_DISPLAY.has(status) && 'node-running',
         status === 'APPROVAL' && 'node-attention',
-        status === 'PENDING' && 'border-dashed',
+        (status === 'PENDING' || status === 'RETRYING' || status === 'WAITING_PROVIDER') && 'border-dashed',
         data.disabled && 'opacity-55',
         selected && 'ring-4 ring-accent/20',
       )}
       style={{ borderColor }}
       data-testid={`node-${id}`}
       data-status={run?.status ?? 'IDLE'}
+      data-display-status={status}
     >
       {editable ? (
         <NodeToolbar isVisible={selected} position={Position.Top} offset={10} className="nodrag nopan">
@@ -192,7 +226,7 @@ function StudioNodeViewInner({ id, type, data, selected }: NodeProps<StudioNode>
           style={{ background: meta.color }}
           aria-hidden
         >
-          <StatusGlyph className={cn('h-3.5 w-3.5', status === 'RUNNING' && 'animate-spin')} />
+          <StatusGlyph className={cn('h-3.5 w-3.5', ACTIVE_DISPLAY.has(status) && 'animate-spin')} />
         </span>
       ) : null}
 
@@ -203,7 +237,7 @@ function StudioNodeViewInner({ id, type, data, selected }: NodeProps<StudioNode>
         >
           <span className="flex min-w-0 items-center gap-1.5 font-medium" style={{ color: meta.color }}>
             {StatusGlyph ? (
-              <StatusGlyph className={cn('h-3.5 w-3.5 shrink-0', status === 'RUNNING' && 'animate-spin')} aria-hidden />
+              <StatusGlyph className={cn('h-3.5 w-3.5 shrink-0', ACTIVE_DISPLAY.has(status) && 'animate-spin')} aria-hidden />
             ) : null}
             <span className="truncate">{meta.label}</span>
           </span>
@@ -215,16 +249,20 @@ function StudioNodeViewInner({ id, type, data, selected }: NodeProps<StudioNode>
             >
               Review
             </Link>
-          ) : status === 'RUNNING' && typeof run?.progress === 'number' ? (
+          ) : (status === 'RETRYING' || status === 'WAITING_PROVIDER') && run?.retryAt ? (
+            <span className="shrink-0 tabular-nums text-muted" title="Next attempt">
+              next {new Date(run.retryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            </span>
+          ) : ACTIVE_DISPLAY.has(status) && typeof run?.progress === 'number' ? (
             <span className="shrink-0 tabular-nums text-muted">{Math.round(run.progress * 100)}%</span>
-          ) : run?.durationMs !== null && run?.durationMs !== undefined && status !== 'RUNNING' ? (
+          ) : run?.durationMs !== null && run?.durationMs !== undefined && !ACTIVE_DISPLAY.has(status) ? (
             <span className="shrink-0 tabular-nums text-muted" title="Execution time">
               {formatDuration(run.durationMs)}
             </span>
           ) : null}
         </div>
       ) : null}
-      {status === 'RUNNING' && typeof run?.progress === 'number' ? (
+      {ACTIVE_DISPLAY.has(status) && typeof run?.progress === 'number' ? (
         <div
           className="mx-3.5 mb-2 h-1 overflow-hidden rounded-full bg-surface-3"
           role="progressbar"

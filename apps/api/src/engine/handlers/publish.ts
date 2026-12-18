@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { notify } from '../../services/notifications.js';
 import { type DemoFailureMode, uploadToYouTube } from '../../services/youtube-upload.js';
 import { success, type NodeHandler } from '../types.js';
-import { requireContent } from './helpers.js';
+import { appendMediaCredits, requireContent } from './helpers.js';
 
 const videoRef = z.object({
   generatedVideoId: z.string(),
@@ -80,6 +80,11 @@ export const youtubeHandler: NodeHandler = async (ctx) => {
   const content = requireContent(ctx);
   const overrides = (ctx.input.approval as { overrides?: { title?: string; description?: string } } | undefined)?.overrides ?? {};
   const meta = sanitiseMetadata(overrides.title || cfg.title, overrides.description || cfg.description, cfg.tags);
+  const credits = z.array(z.string()).safeParse((ctx.input.visuals as { descriptionCredits?: unknown } | undefined)?.descriptionCredits);
+  if (credits.success && credits.data.length) {
+    meta.description = appendMediaCredits(meta.description, credits.data);
+    await ctx.log('info', `Added ${credits.data.length} media credit line(s) to the description (licence attribution)`);
+  }
   const publishAt = cfg.publishAt && !/\{\{/.test(cfg.publishAt) ? new Date(cfg.publishAt) : null;
   if (publishAt && (Number.isNaN(publishAt.getTime()) || publishAt < new Date())) {
     throw new StudioError('validation', 'Scheduled publish time must be a valid future date');

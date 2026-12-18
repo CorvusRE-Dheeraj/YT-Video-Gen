@@ -5,7 +5,11 @@ import {
   Bell,
   BookOpen,
   ChevronRight,
+  CalendarClock,
   Clapperboard,
+  Film,
+  Images,
+  Plus,
   FileText,
   KeyRound,
   LayoutDashboard,
@@ -19,14 +23,14 @@ import {
   Sun,
   User as UserIcon,
   Workflow,
-  Youtube,
+  type LucideIcon,
   History,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import type { GlobalEvent } from '@studio/shared';
-import { useLogout, useMe } from '../../hooks/auth';
+import { useCan, useLogout, useMe } from '../../hooks/auth';
 import { useSettings } from '../../hooks/queries';
 import { useEventStream } from '../../hooks/sse';
 import { api } from '../../lib/api';
@@ -37,19 +41,44 @@ import { useUi } from '../../stores/ui';
 import { Menu } from '../ui/dialog';
 import { Badge, Button, Tooltip } from '../ui/primitives';
 
-const NAV = [
-  { to: '/', label: 'Overview', icon: LayoutDashboard, end: true },
-  { to: '/workflows', label: 'Workflows', icon: Workflow },
-  { to: '/builder', label: 'Workflow Builder', icon: Activity },
-  { to: '/prompts', label: 'Prompt Templates', icon: FileText },
-  { to: '/integrations', label: 'Integrations', icon: Plug },
-  { to: '/credentials', label: 'Credentials', icon: KeyRound },
-  { to: '/executions', label: 'Executions', icon: History },
-  { to: '/videos', label: 'Generated Videos', icon: Clapperboard },
-  { to: '/published', label: 'Published Videos', icon: Youtube },
-  { to: '/analytics', label: 'Analytics', icon: BarChart3 },
-  { to: '/settings', label: 'Settings', icon: Settings },
-  { to: '/help', label: 'Help', icon: BookOpen },
+interface NavItem {
+  to: string;
+  label: string;
+  icon: LucideIcon;
+  end?: boolean;
+}
+
+/** Studio pages cover everyday use; Advanced exposes the workflow engine; Workspace holds setup. */
+const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
+  {
+    label: 'Studio',
+    items: [
+      { to: '/', label: 'Overview', icon: LayoutDashboard, end: true },
+      { to: '/create', label: 'Create Video', icon: Clapperboard },
+      { to: '/videos', label: 'My Videos', icon: Film },
+      { to: '/automation', label: 'Automation', icon: CalendarClock },
+      { to: '/executions', label: 'Executions', icon: History },
+    ],
+  },
+  {
+    label: 'Advanced',
+    items: [
+      { to: '/workflows', label: 'Workflows', icon: Workflow },
+      { to: '/builder', label: 'Workflow Builder', icon: Activity },
+      { to: '/prompts', label: 'Prompt Templates', icon: FileText },
+      { to: '/media-library', label: 'Media Library', icon: Images },
+    ],
+  },
+  {
+    label: 'Workspace',
+    items: [
+      { to: '/integrations', label: 'Integrations', icon: Plug },
+      { to: '/credentials', label: 'Credentials', icon: KeyRound },
+      { to: '/analytics', label: 'Analytics', icon: BarChart3 },
+      { to: '/settings', label: 'Settings', icon: Settings },
+      { to: '/help', label: 'Help', icon: BookOpen },
+    ],
+  },
 ];
 
 /** True while the viewport matches the query (e.g. narrow screens). */
@@ -80,42 +109,51 @@ function Sidebar() {
         <img src="/favicon.svg" alt="" className="h-7 w-7 shrink-0" />
         {!collapsed ? (
           <div className="min-w-0 leading-tight">
-            <div className="truncate text-sm font-semibold">AI Workflow Studio</div>
-            <div className="truncate text-[11px] text-faint">Automation for AI video</div>
+            <div className="truncate text-sm font-semibold">AI Video Studio</div>
+            <div className="truncate text-[11px] text-faint">Create · automate · publish</div>
           </div>
         ) : null}
       </div>
-      <nav className="flex-1 space-y-0.5 overflow-y-auto p-2">
-        {NAV.map((item) => {
-          const link = (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              end={item.end ?? false}
-              className={({ isActive }) =>
-                cn(
-                  'flex h-9 items-center gap-3 rounded-lg px-2.5 text-[13.5px] transition-colors',
-                  isActive ? 'bg-surface-2 font-medium text-fg' : 'text-muted hover:bg-surface-2/60 hover:text-fg',
-                  collapsed && 'justify-center px-0',
-                )
-              }
-            >
-              {({ isActive }) => (
-                <>
-                  <item.icon className={cn('h-[18px] w-[18px] shrink-0', isActive && 'text-accent')} aria-hidden />
-                  {!collapsed ? <span className="truncate">{item.label}</span> : <span className="sr-only">{item.label}</span>}
-                </>
-              )}
-            </NavLink>
-          );
-          return collapsed ? (
-            <Tooltip key={item.to} content={item.label} side="right">
-              {link}
-            </Tooltip>
-          ) : (
-            link
-          );
-        })}
+      <nav aria-label="Main" className="flex-1 overflow-y-auto p-2">
+        {NAV_GROUPS.map((group) => (
+          <div key={group.label} className="mb-3 space-y-0.5" role="group" aria-label={group.label}>
+            {collapsed ? (
+              <div className="mx-2 mb-1.5 mt-1 border-t border-line first:hidden" aria-hidden />
+            ) : (
+              <p className="px-2.5 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-faint">{group.label}</p>
+            )}
+            {group.items.map((item) => {
+              const link = (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.end ?? false}
+                  className={({ isActive }) =>
+                    cn(
+                      'flex h-9 items-center gap-3 rounded-lg px-2.5 text-[13.5px] transition-colors',
+                      isActive ? 'bg-surface-2 font-medium text-fg' : 'text-muted hover:bg-surface-2/70 hover:text-fg',
+                      collapsed && 'justify-center px-0',
+                    )
+                  }
+                >
+                  {({ isActive }) => (
+                    <>
+                      <item.icon className={cn('h-[18px] w-[18px] shrink-0', isActive && 'text-accent')} aria-hidden />
+                      {!collapsed ? <span className="truncate">{item.label}</span> : <span className="sr-only">{item.label}</span>}
+                    </>
+                  )}
+                </NavLink>
+              );
+              return collapsed ? (
+                <Tooltip key={item.to} content={item.label} side="right">
+                  {link}
+                </Tooltip>
+              ) : (
+                link
+              );
+            })}
+          </div>
+        ))}
       </nav>
       <div className={cn('border-t border-line p-2', narrow && 'hidden')}>
         <Button
@@ -321,6 +359,17 @@ function SystemStatus() {
   );
 }
 
+function CreateVideoButton() {
+  const navigate = useNavigate();
+  const canEdit = useCan('EDITOR');
+  if (!canEdit) return null;
+  return (
+    <Button size="sm" className="mr-1 hidden sm:inline-flex" onClick={() => void navigate('/create')} data-testid="topbar-create-video">
+      <Plus className="h-4 w-4" /> Create Video
+    </Button>
+  );
+}
+
 function Topbar({ demoMode }: { demoMode: boolean | undefined }) {
   const { title, crumbs } = useHeader();
   const theme = useUi((s) => s.theme);
@@ -367,6 +416,7 @@ function Topbar({ demoMode }: { demoMode: boolean | undefined }) {
       </div>
       <GlobalSearch />
       <div className="flex items-center gap-1">
+        <CreateVideoButton />
         <SystemStatus />
         <Notifications />
         <Button

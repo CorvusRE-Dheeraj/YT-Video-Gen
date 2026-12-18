@@ -1,15 +1,28 @@
-import { CATEGORY_LABELS, getNodeDefinition, parseNodeConfig, type NodeCategory, type NodeField } from '@studio/node-registry';
-import { BookOpen, Copy, ExternalLink, KeyRound, RefreshCw, Trash2, X } from 'lucide-react';
+import {
+  CATEGORY_LABELS,
+  GEMINI_FREE_TIER_MODELS,
+  credentialSpecFor,
+  getNodeDefinition,
+  parseNodeConfig,
+  type NodeCategory,
+  type NodeField,
+} from '@studio/node-registry';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { BookOpen, Copy, ExternalLink, KeyRound, RefreshCw, Trash2, Volume2, X, Zap } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { toast } from 'sonner';
+import { LibrarySummaryLine, libraryWarnings, useMediaLibrary } from '../components/media-library';
 import { CATEGORY_COLORS, NodeIcon } from '../components/node-icon';
+import { LicenseBadge, PiperPreviewPanel, PiperStateBadge, usePiperStatus, usePiperVoices } from '../components/piper';
+import { useCan } from '../hooks/auth';
+import { api, errorMessage } from '../lib/api';
 import { Badge, Button, CodeBlock, Field, Input, Select, Switch, Tabs, Textarea } from '../components/ui/primitives';
 import { useCredentials, useMediaAssets, usePromptTemplates } from '../hooks/queries';
 import { cn, formatDuration } from '../lib/format';
-import type { NodeExecution } from '../lib/types';
+import type { IntegrationsResponse, NodeExecution } from '../lib/types';
 import { useEditor, type StudioNode } from './store';
-import { nodeDisplayStatus, STATUS_META } from './StudioNodeView';
+import { nodeDisplayStatus, statusMeta } from './StudioNodeView';
 
 function JsonField({ value, onChange, id }: { value: unknown; onChange: (v: unknown) => void; id: string }) {
   const [text, setText] = useState(() => JSON.stringify(value ?? {}, null, 2));
@@ -42,16 +55,187 @@ function JsonField({ value, onChange, id }: { value: unknown; onChange: (v: unkn
   );
 }
 
+interface GeminiModelsResponse {
+  ok: boolean;
+  message?: string;
+  freeTierModels: string[];
+  discovery: {
+    models: { id: string; displayName: string; freeTier: boolean; documented: boolean }[];
+    fetchedAt: string;
+    cached: boolean;
+  } | null;
+}
+
+/** Cached model discovery for a Gemini credential (reads the server cache only; no Google request). */
+function useGeminiModels(credentialId: string | null) {
+  return useQuery({
+    queryKey: ['gemini-models', credentialId],
+    enabled: Boolean(credentialId),
+    staleTime: 60_000,
+    queryFn: () => api.post<GeminiModelsResponse>('/integrations/gemini/models', { credentialId, refresh: false }),
+  });
+}
+
+/** Primary model: the documented options plus any other text model discovered for the selected key. */
+function GeminiModelSelect({
+  id,
+  field,
+  value,
+  onChange,
+  credentialId,
+}: {
+  id: string;
+  field: NodeField;
+  value: string;
+  onChange: (v: unknown) => void;
+  credentialId: string | null;
+}) {
+  const models = useGeminiModels(credentialId);
+  const discovered = models.data?.discovery?.models ?? [];
+  const documented = new Set((field.options ?? []).map((o) => o.value));
+  const extra = discovered.filter((m) => !documented.has(m.id));
+  const known = documented.has(value) || extra.some((m) => m.id === value);
+  const unavailable = Boolean(models.data?.discovery) && Boolean(value) && !discovered.some((m) => m.id === value);
+  return (
+    <>
+      <Select id={id} value={value} onChange={(e) => onChange(e.target.value)}>
+        {field.options?.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        ))}
+        {extra.map((m) => (
+          <option key={m.id} value={m.id}>
+            {m.displayName} ({m.id}){m.freeTier ? ' · free tier' : ' · free tier not verified'}
+          </option>
+        ))}
+        {!known && value ? <option value={value}>{value}</option> : null}
+      </Select>
+      {unavailable ? (
+        <p className="mt-1 text-xs text-warning">
+          This model is not in the list for the selected API key. Runs will try it, then the fallbacks.
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** Ordered fallback checklist. Only models with verified free-tier access can be chosen. */
+function GeminiFallbackModels({
+  id,
+  value,
+  onChange,
+  primary,
+  credentialId,
+}: {
+  id: string;
+  value: unknown;
+  onChange: (v: unknown) => void;
+  primary: string;
+  credentialId: string | null;
+}) {
+  const models = useGeminiModels(credentialId);
+  const selected = Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+  const discovery = models.data?.discovery;
+  const available = new Set((discovery?.models ?? []).map((m) => m.id));
+  const order = [
+    ...selected.filter((m) => GEMINI_FREE_TIER_MODELS.includes(m)),
+    ...GEMINI_FREE_TIER_MODELS.filter((m) => !selected.includes(m)),
+  ];
+  return (
+    <div id={id} role="group" className="space-y-1.5" data-testid="gemini-fallback-models">
+      {order.map((m) => {
+        const index = selected.indexOf(m);
+        const isPrimary = m === primary;
+        return (
+          <label key={m} className={cn('flex items-center gap-2 text-sm', isPrimary && 'opacity-60')}>
+            <input
+              type="checkbox"
+              className="h-4 w-4 accent-[var(--accent)]"
+              checked={index >= 0}
+              disabled={isPrimary}
+              onChange={(e) => onChange(e.target.checked ? [...selected, m] : selected.filter((x) => x !== m))}
+            />
+            <span className="w-4 text-right text-xs tabular-nums text-faint">{index >= 0 ? index + 1 : ''}</span>
+            <span className="font-mono text-xs">{m}</span>
+            {isPrimary ? (
+              <Badge tone="neutral">primary</Badge>
+            ) : discovery ? (
+              available.has(m) ? (
+                <Badge tone="success">available</Badge>
+              ) : (
+                <Badge tone="warning">not on this key</Badge>
+              )
+            ) : null}
+          </label>
+        );
+      })}
+      {selected.some((m) => !GEMINI_FREE_TIER_MODELS.includes(m)) ? (
+        <p className="text-xs text-danger">
+          Remove models without verified free-tier access: {selected.filter((m) => !GEMINI_FREE_TIER_MODELS.includes(m)).join(', ')}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** Model discovery and the busy/fallback behaviour inside the Gemini node. */
+function GeminiNodePanel({ credentialId, demoMode }: { credentialId: string | null; demoMode: boolean }) {
+  const qc = useQueryClient();
+  const canEdit = useCan('EDITOR');
+  const models = useGeminiModels(credentialId);
+  const discover = useMutation({
+    mutationFn: () => api.post<GeminiModelsResponse>('/integrations/gemini/models', { credentialId, refresh: true }),
+    onSuccess: (r) => {
+      if (r.ok) toast.success(`${r.discovery?.models.length ?? 0} Gemini text models are available to this key`);
+      else toast.error(r.message ?? 'Could not list the models');
+      qc.setQueryData(['gemini-models', credentialId], r.ok ? r : models.data);
+    },
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+  const d = models.data?.discovery;
+  return (
+    <Section title="Gemini availability" aside={d ? <Badge tone="success">{d.models.length} models</Badge> : undefined}>
+      <div className="space-y-2 text-xs leading-relaxed text-muted" data-testid="gemini-note">
+        <p>
+          When Gemini is busy (HTTP 503 &quot;high demand&quot;), rate limited (429) or unreachable, this node tries each fallback model
+          once (&quot;Using fallback model&quot;). If none answers, the run keeps its place and retries after about 30 s, 60 s, 120 s and
+          240 s (&quot;Retrying Gemini&quot;), then every few minutes (&quot;Waiting for provider&quot;) until the maximum waiting time. The
+          wait is stored in the database, so it continues after a restart; the script is generated only once and nothing is uploaded twice.
+        </p>
+        <p>Fallbacks are limited to models listed as free of charge on Google&apos;s free tier, and only those your API key can use.</p>
+        {credentialId ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" disabled={!canEdit} loading={discover.isPending} onClick={() => discover.mutate()}>
+              <RefreshCw className="h-3 w-3" /> Discover models
+            </Button>
+            <span>
+              {d ? `Last checked ${new Date(d.fetchedAt).toLocaleString()}` : 'Not checked yet (runs check automatically).'}
+              {demoMode ? ' Lists models from Google (free; no tokens used).' : ''}
+            </span>
+          </div>
+        ) : (
+          <p>Select a Gemini API key to see which models it can use.</p>
+        )}
+      </div>
+    </Section>
+  );
+}
+
 function FieldInput({
   field,
   value,
   onChange,
   nodeId,
+  credentialId = null,
+  config,
 }: {
   field: NodeField;
   value: unknown;
   onChange: (v: unknown) => void;
   nodeId: string;
+  credentialId?: string | null;
+  config?: Record<string, unknown>;
 }) {
   const id = `f-${nodeId}-${field.key}`;
   const prompts = usePromptTemplates();
@@ -176,6 +360,20 @@ function FieldInput({
           ) : null}
         </div>
       );
+    case 'piper-voice':
+      return <PiperVoiceSelect id={id} value={String(value ?? '')} onChange={onChange} />;
+    case 'gemini-model':
+      return <GeminiModelSelect id={id} field={field} value={String(value ?? '')} onChange={onChange} credentialId={credentialId} />;
+    case 'gemini-fallback-models':
+      return (
+        <GeminiFallbackModels
+          id={id}
+          value={value}
+          onChange={onChange}
+          primary={typeof config?.model === 'string' ? config.model : ''}
+          credentialId={credentialId}
+        />
+      );
     case 'media-asset':
       return (
         <Select id={id} value={String(value ?? '')} onChange={(e) => onChange(e.target.value || null)}>
@@ -198,6 +396,182 @@ function FieldInput({
         />
       );
   }
+}
+
+/** Installed Piper voices; empty value = the server default voice. */
+function PiperVoiceSelect({ id, value, onChange }: { id: string; value: string; onChange: (v: unknown) => void }) {
+  const voices = usePiperVoices();
+  const installed = (voices.data?.installed ?? []).filter((v) => v.status === 'ok');
+  const missing = Boolean(value) && voices.data && !installed.some((v) => v.id === value);
+  return (
+    <>
+      <Select id={id} value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">Default voice{voices.data ? ` (${voices.data.defaultVoice})` : ''}</option>
+        {installed.map((v) => (
+          <option key={v.id} value={v.id}>
+            {v.name} — {v.languageName} ({v.accent}), {v.quality}
+            {v.licenseClass === 'non_commercial' ? ' · non-commercial' : v.licenseClass === 'unknown' ? ' · licence unclear' : ''}
+          </option>
+        ))}
+        {missing ? <option value={value}>{value} (not installed)</option> : null}
+      </Select>
+      {missing ? (
+        <p className="mt-1 text-xs text-danger">This voice is not installed on the server. Install it or choose another voice.</p>
+      ) : null}
+    </>
+  );
+}
+
+/** Piper status, test and preview inside the Voiceover node (only when the Piper provider is selected). */
+function PiperNodePanel({ config }: { config: Record<string, unknown> }) {
+  const status = usePiperStatus();
+  const voices = usePiperVoices();
+  const qc = useQueryClient();
+  const canEdit = useCan('EDITOR');
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const voiceId = typeof config.piperVoice === 'string' && config.piperVoice ? config.piperVoice : (voices.data?.defaultVoice ?? '');
+  const selected = voices.data?.installed.find((v) => v.id === voiceId);
+  const test = useMutation({
+    mutationFn: () => api.post<{ ok: boolean; message: string }>('/integrations/piper/test', { mode: 'voice', voiceId }),
+    onSuccess: (r) => {
+      if (r.ok) toast.success(r.message);
+      else toast.error(r.message);
+      void qc.invalidateQueries({ queryKey: ['piper'] });
+    },
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+  const s = status.data;
+  const ready = Boolean(s?.installed && s.voicesInstalled > 0);
+  return (
+    <Section title="Piper TTS (local)" aside={s ? <PiperStateBadge state={s.state} /> : undefined}>
+      <div className="space-y-3 text-xs" data-testid="piper-node-panel">
+        {s && !ready ? (
+          <p role="alert" className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 leading-relaxed text-muted">
+            {s.installed ? 'No Piper voice is installed.' : 'Piper is not installed on the server.'} Run{' '}
+            <span className="font-mono text-fg">npm run setup:piper</span> in the project folder, then restart the API.{' '}
+            <Link to="/integrations" className="text-accent hover:underline">
+              Setup instructions
+            </Link>
+          </p>
+        ) : null}
+        <p className="leading-relaxed text-muted">
+          Free and offline: no API key, no billing and no cloud request. Output is 16-bit WAV from Piper
+          {selected?.sampleRate ? ` (${selected.sampleRate} Hz mono)` : ''}, converted to 48 kHz stereo PCM for rendering. Subtitles are
+          timed from the measured audio per scene (estimated within a scene, not word-aligned).
+        </p>
+        {selected && selected.licenseClass !== 'commercial' ? (
+          <p className="flex items-center gap-2 text-muted">
+            <LicenseBadge cls={selected.licenseClass} /> {selected.licenseNote}
+          </p>
+        ) : null}
+        {ready ? (
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={!canEdit} loading={test.isPending} onClick={() => test.mutate()}>
+              <Zap className="h-3 w-3" /> Test voice
+            </Button>
+            <Button
+              size="sm"
+              variant={previewOpen ? 'secondary' : 'outline'}
+              onClick={() => setPreviewOpen((o) => !o)}
+              aria-expanded={previewOpen}
+            >
+              <Volume2 className="h-3 w-3" /> Preview voice
+            </Button>
+          </div>
+        ) : null}
+        {ready && previewOpen ? (
+          <PiperPreviewPanel
+            idPrefix="node"
+            voiceId={voiceId}
+            onVoiceChange={() => undefined}
+            speakingRate={typeof config.speakingRate === 'number' ? config.speakingRate : 1}
+            sentenceSilence={typeof config.sentenceSilence === 'number' ? config.sentenceSilence : 0.2}
+            voiceVolume={typeof config.voiceVolume === 'number' ? config.voiceVolume : 1}
+          />
+        ) : null}
+      </div>
+    </Section>
+  );
+}
+
+/** Wikimedia Commons notes inside the Video Generation node (only when that provider is selected). */
+function WikimediaNodePanel() {
+  const integrations = useQuery({ queryKey: ['integrations'], queryFn: () => api.get<IntegrationsResponse>('/integrations') });
+  const ready = integrations.data?.wikimedia?.contactConfigured;
+  return (
+    <Section
+      title="Wikimedia Commons"
+      aside={ready === undefined ? undefined : <Badge tone={ready ? 'success' : 'warning'}>{ready ? 'ready' : 'contact not set'}</Badge>}
+    >
+      <div className="space-y-2 text-xs leading-relaxed text-muted" data-testid="wikimedia-note">
+        {ready === false ? (
+          <p role="alert" className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2">
+            Set <span className="font-mono">WIKIMEDIA_CONTACT</span> in .env to your email address or website and restart the API. Wikimedia
+            requires contact details in the User-Agent; real-mode runs are blocked until it is set.
+          </p>
+        ) : null}
+        <p>
+          Free stock footage from commons.wikimedia.org: no API key, no account, no cost. Each scene is searched with the script&apos;s
+          keywords. Real video clips are used first; when none is relevant, a licensed photo is animated with a smooth zoom or pan (if
+          allowed). WebM, Ogg, MOV and MP4 files are converted with FFmpeg to 1920x1080 or 1080x1920.
+        </p>
+        <p>
+          Only public domain, CC0 and CC BY files are accepted; share-alike, non-commercial, no-derivatives and unclear licences are
+          rejected. Creators, licences, source links and the changes made are added to the YouTube description automatically.
+        </p>
+        <p>
+          Requests are sent one at a time, cached for 24 hours and slowed down when Wikimedia asks (Retry-After). Scheduled runs are
+          supported. Demo mode never contacts Wikimedia.
+        </p>
+        <p>
+          If Commons is busy, the node waits with growing pauses and shows &quot;Waiting for provider&quot;. If it stays busy, cached
+          results, licensed Commons clips from earlier runs and (if chosen) your media library fill the missing scenes (&quot;Fallback
+          media&quot;). With nothing usable, the run waits and retries later, keeping the Gemini script. It never uses simulated footage.
+        </p>
+      </div>
+    </Section>
+  );
+}
+
+/** Library readiness inside the Video Generation node (only when the Local Stock Media Library provider is selected). */
+function LibraryNodePanel({ config }: { config: Record<string, unknown> }) {
+  const lib = useMediaLibrary();
+  const s = lib.data?.summary;
+  const category = typeof config.libraryCategory === 'string' ? config.libraryCategory.trim().toLowerCase() : '';
+  const allowImages = config.libraryAllowImages !== false;
+  const counts = s ? (category ? (s.categories[category] ?? { videos: 0, images: 0 }) : { videos: s.videos, images: s.images }) : null;
+  const usable = counts ? counts.videos + (allowImages ? counts.images : 0) : null;
+  const warnings = libraryWarnings(s);
+  return (
+    <Section
+      title="Local Stock Media Library"
+      aside={usable === null ? undefined : <Badge tone={usable ? 'success' : 'danger'}>{usable ? `${usable} usable` : 'not ready'}</Badge>}
+    >
+      <div className="space-y-2 text-xs" data-testid="library-node-panel">
+        {usable === 0 ? (
+          <p role="alert" className="rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 leading-relaxed text-muted">
+            No usable {allowImages ? 'videos or photos' : 'videos'}
+            {category ? ` in category "${category}"` : ''}. Runs will not start until you upload media.
+          </p>
+        ) : null}
+        <p className="leading-relaxed text-muted">
+          Picks your own licensed clips by matching each scene description against their tags, category, title and description, then trims,
+          crops and resizes them with FFmpeg. No Pexels or Pixabay request, so it also works in scheduled runs and in demo mode.
+        </p>
+        {s ? <LibrarySummaryLine summary={s} /> : null}
+        {warnings.length && usable ? (
+          <ul className="list-disc space-y-0.5 pl-4 text-muted">
+            {warnings.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+        ) : null}
+        <Link to="/settings?tab=media" className="inline-flex items-center gap-1 text-accent hover:underline">
+          Manage media library <ExternalLink className="h-3 w-3" />
+        </Link>
+      </div>
+    </Section>
+  );
 }
 
 function visible(field: NodeField, config: Record<string, unknown>) {
@@ -242,7 +616,6 @@ export function ConfigPanel({
   const executionId = useEditor((s) => s.activeExecutionId);
   const allIssues = useEditor((s) => s.issues);
   const issues = useMemo(() => allIssues.filter((i) => i.nodeId === node.id), [allIssues, node.id]);
-  const credentialProviders = def?.credential?.providers ?? [];
   const creds = useCredentials();
   const [tab, setTab] = useState<PanelTab>('parameters');
   const [idDraft, setIdDraft] = useState(node.id);
@@ -262,10 +635,14 @@ export function ConfigPanel({
   const fields = def.fields.filter((f) => visible(f, config));
   const main = fields.filter((f) => f.group !== 'advanced');
   const advanced = fields.filter((f) => f.group === 'advanced');
-  const matchingCreds = (creds.data ?? []).filter((c) => credentialProviders.includes(c.provider as never));
+  // The accepted credential can depend on the configuration (e.g. the Video Generation provider).
+  const credSpec = credentialSpecFor(def, config);
+  const credentialProviders: string[] = credSpec?.providers ?? [];
+  const matchingCreds = (creds.data ?? []).filter((c) => credentialProviders.includes(c.provider));
+  const usesPixabay = credentialProviders.includes('pixabay');
   const color = CATEGORY_COLORS[def.category as NodeCategory];
   const status = nodeDisplayStatus(node.type, run, executionActive);
-  const meta = STATUS_META[status];
+  const meta = statusMeta(node.type, status);
   const StatusGlyph = meta.icon;
   const hasOutput = Boolean(nodeExecution);
   const activeTab: PanelTab = tab === 'output' && !hasOutput ? 'parameters' : tab;
@@ -275,7 +652,14 @@ export function ConfigPanel({
   const renderField = (f: NodeField) => (
     <Field key={f.key} label={f.label} htmlFor={`f-${node.id}-${f.key}`} help={f.help} error={fieldErrors[f.key]}>
       <div>
-        <FieldInput field={f} value={config[f.key]} onChange={(v) => setConfig(f.key, v)} nodeId={node.id} />
+        <FieldInput
+          field={f}
+          value={config[f.key]}
+          onChange={(v) => setConfig(f.key, v)}
+          nodeId={node.id}
+          credentialId={node.data.credentialId ?? null}
+          config={config}
+        />
         {node.type === 'trigger.webhook' && f.key === 'token' && !readOnly ? (
           <Button
             size="sm"
@@ -404,13 +788,18 @@ export function ConfigPanel({
         <fieldset disabled={readOnly} className={cn('space-y-6', activeTab === 'output' && 'hidden')}>
           {activeTab === 'parameters' ? (
             <>
-              {def.credential ? (
+              {def.credential && !credSpec ? (
+                <Section title="Credential">
+                  <p className="text-sm text-muted">The selected provider needs no credential.</p>
+                </Section>
+              ) : null}
+              {credSpec ? (
                 <Section title="Credential">
                   <Field
                     label={
                       <span className="flex items-center gap-1.5">
-                        <KeyRound className="h-3.5 w-3.5" /> {def.credential.label}
-                        {def.credential.requiredInRealMode ? (
+                        <KeyRound className="h-3.5 w-3.5" /> {credSpec.label}
+                        {credSpec.requiredInRealMode ? (
                           <Badge tone={demoMode ? 'neutral' : 'warning'}>{demoMode ? 'optional in demo' : 'required'}</Badge>
                         ) : null}
                       </span>
@@ -444,6 +833,21 @@ export function ConfigPanel({
                       ))}
                     </Select>
                   </Field>
+                  {node.data.credentialId && !matchingCreds.some((c) => c.id === node.data.credentialId) && creds.data ? (
+                    <p className="mt-2 text-xs text-warning">
+                      The selected credential does not match this provider. Choose a {credSpec.label}.
+                    </p>
+                  ) : null}
+                  {usesPixabay ? (
+                    <p
+                      className="mt-3 rounded-lg border border-info/30 bg-info/10 px-3 py-2 text-xs leading-relaxed text-muted"
+                      data-testid="pixabay-usage-note"
+                    >
+                      Pixabay asks for human-initiated use: this node runs Pixabay searches only in runs you start (Execute or Retry).
+                      Scheduled and webhook runs fail with a clear message until Pixabay grants permission and an admin enables it in
+                      Settings → General. Results are cached for 24 hours and credited in the video’s sources.
+                    </p>
+                  ) : null}
                 </Section>
               ) : null}
 
@@ -471,6 +875,10 @@ export function ConfigPanel({
                   </p>
                 ) : null}
               </Section>
+              {node.type === 'audio.voiceover' && config.provider === 'piper' ? <PiperNodePanel config={config} /> : null}
+              {node.type === 'video.generate' && config.provider === 'local_library' ? <LibraryNodePanel config={config} /> : null}
+              {node.type === 'video.generate' && config.provider === 'wikimedia' ? <WikimediaNodePanel /> : null}
+              {node.type === 'ai.gemini' ? <GeminiNodePanel credentialId={node.data.credentialId ?? null} demoMode={demoMode} /> : null}
             </>
           ) : null}
 

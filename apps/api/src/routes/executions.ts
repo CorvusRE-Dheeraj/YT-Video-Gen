@@ -59,7 +59,30 @@ export function executionsRouter(app: AppContext, runtime: ExecutionRuntime): Ro
       }),
       app.prisma.execution.count({ where }),
     ]);
-    res.json(paginated(items, total, q.page, q.pageSize));
+    // Additive fields for the Executions table: retries (extra attempts over all nodes) and the
+    // failed node's type. One query for the page, limited to rows that matter.
+    const nodeRows = items.length
+      ? await app.prisma.nodeExecution.findMany({
+          where: { executionId: { in: items.map((e) => e.id) }, OR: [{ attempt: { gt: 1 } }, { status: 'FAILED' }] },
+          select: { executionId: true, nodeId: true, nodeType: true, attempt: true, status: true },
+        })
+      : [];
+    res.json(
+      paginated(
+        items.map((e) => {
+          const rows = nodeRows.filter((n) => n.executionId === e.id);
+          const failed = rows.find((n) => n.nodeId === e.failedNodeId) ?? rows.find((n) => n.status === 'FAILED');
+          return {
+            ...e,
+            retryCount: rows.reduce((sum, n) => sum + Math.max(0, n.attempt - 1), 0),
+            failedNodeType: failed?.nodeType ?? null,
+          };
+        }),
+        total,
+        q.page,
+        q.pageSize,
+      ),
+    );
   });
 
   r.get('/:id', async (req, res) => {

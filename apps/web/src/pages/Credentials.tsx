@@ -16,6 +16,7 @@ export const PROVIDER_LABELS: Record<string, string> = {
   gemini: 'Google Gemini API',
   google_tts: 'Google Cloud Text-to-Speech',
   pexels: 'Pexels',
+  pixabay: 'Pixabay API',
   s3: 'S3 / GCS (HMAC)',
   http_header: 'HTTP header (for HTTP Request node)',
   youtube: 'YouTube (OAuth)',
@@ -31,6 +32,15 @@ const PROVIDER_FIELDS: Record<
   google_tts: [{ key: 'apiKey', label: 'API key', secret: true, help: 'Google Cloud API key restricted to the Cloud Text-to-Speech API.' }],
   pexels: [
     { key: 'apiKey', label: 'API key', secret: true, help: 'From pexels.com/api. Pexels media is free to use under the Pexels License.' },
+  ],
+  pixabay: [
+    {
+      key: 'apiKey',
+      label: 'API key',
+      secret: true,
+      placeholder: 'Your Pixabay API key',
+      help: 'Shown on pixabay.com/api/docs once you are logged in. Media is free to use under the Pixabay Content License. Searches are cached for 24 hours; scheduled runs need Pixabay’s permission (Settings → General).',
+    },
   ],
   s3: [
     { key: 'bucket', label: 'Bucket' },

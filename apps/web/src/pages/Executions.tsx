@@ -1,17 +1,72 @@
-import { useQuery } from '@tanstack/react-query';
-import { EXECUTION_STATUSES, TRIGGER_TYPES } from '@studio/shared';
-import { History } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { getNodeDefinition } from '@studio/node-registry';
+import { EXECUTION_STATUSES, TERMINAL_EXECUTION_STATUSES, TRIGGER_TYPES } from '@studio/shared';
+import { Eye, History, MoreHorizontal, RotateCcw, Square, Workflow } from 'lucide-react';
 import { useState } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
+import { toast } from 'sonner';
 import { ExecutionStatusBadge, PublicationBadge } from '../components/status';
-import { Badge, Card, EmptyState, ErrorBlock, Input, LoadingBlock, PageHeader, Pagination, Select } from '../components/ui/primitives';
-import { api } from '../lib/api';
+import { Menu } from '../components/ui/dialog';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorBlock,
+  Input,
+  LoadingBlock,
+  PageHeader,
+  Pagination,
+  Select,
+} from '../components/ui/primitives';
+import { useCan } from '../hooks/auth';
+import { api, errorMessage } from '../lib/api';
 import { formatCost, formatDateTime, formatDuration, titleCase } from '../lib/format';
 import type { ExecutionListItem, Paginated } from '../lib/types';
 import { usePageTitle } from '../stores/header';
 
+function RowActions({ execution: e, canEdit }: { execution: ExecutionListItem; canEdit: boolean }) {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const live = !TERMINAL_EXECUTION_STATUSES.includes(e.status);
+  const cancel = useMutation({
+    mutationFn: () => api.post(`/executions/${e.id}/cancel`),
+    onSuccess: () => {
+      toast.info('Cancellation requested');
+      void qc.invalidateQueries({ queryKey: ['executions'] });
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
+  return (
+    <Menu
+      trigger={
+        <Button size="icon-sm" variant="ghost" aria-label={`Actions for execution ${e.id}`}>
+          <MoreHorizontal className="h-4 w-4" />
+        </Button>
+      }
+      items={[
+        { label: 'View details', icon: <Eye className="h-3.5 w-3.5" />, onSelect: () => navigate(`/executions/${e.id}`) },
+        ...(canEdit && live
+          ? [{ label: 'Cancel run', icon: <Square className="h-3.5 w-3.5" />, onSelect: () => cancel.mutate(), danger: true }]
+          : []),
+        ...(canEdit && e.status === 'FAILED'
+          ? [
+              {
+                label: 'Retry from failed step…',
+                icon: <RotateCcw className="h-3.5 w-3.5" />,
+                onSelect: () => navigate(`/executions/${e.id}`),
+              },
+            ]
+          : []),
+        { label: 'Open workflow', icon: <Workflow className="h-3.5 w-3.5" />, onSelect: () => navigate(`/workflows/${e.workflow.id}`) },
+      ]}
+    />
+  );
+}
+
 export default function Executions() {
   usePageTitle('Executions');
+  const canEdit = useCan('EDITOR');
   const [params, setParams] = useSearchParams();
   const [page, setPage] = useState(1);
   const status = params.get('status') ?? '';
@@ -102,8 +157,11 @@ export default function Executions() {
                   <th className="px-2 py-2 font-medium">Started</th>
                   <th className="px-2 py-2 font-medium">Duration</th>
                   <th className="px-2 py-2 font-medium">Est. cost</th>
+                  <th className="px-2 py-2 font-medium">Failed step</th>
+                  <th className="px-2 py-2 font-medium">Retries</th>
                   <th className="px-2 py-2 font-medium">Video</th>
-                  <th className="px-4 py-2 font-medium">YouTube</th>
+                  <th className="px-2 py-2 font-medium">YouTube</th>
+                  <th className="px-4 py-2 text-right font-medium">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -139,6 +197,14 @@ export default function Executions() {
                     <td className="px-2 py-2.5 text-xs text-muted">{formatDateTime(e.startedAt ?? e.createdAt)}</td>
                     <td className="px-2 py-2.5 text-xs tabular-nums text-muted">{formatDuration(e.duration)}</td>
                     <td className="px-2 py-2.5 text-xs tabular-nums text-muted">{e.isDemo ? '—' : formatCost(e.estimatedCost)}</td>
+                    <td className="px-2 py-2.5 text-xs" data-testid="failed-step">
+                      {e.failedNodeType ? (
+                        <span className="text-danger">{getNodeDefinition(e.failedNodeType)?.displayName ?? e.failedNodeType}</span>
+                      ) : (
+                        <span className="text-faint">—</span>
+                      )}
+                    </td>
+                    <td className="px-2 py-2.5 text-xs tabular-nums text-muted">{e.retryCount ?? 0}</td>
                     <td className="px-2 py-2.5 text-xs">
                       {e.video ? (
                         <Link to={`/videos/${e.video.id}`} className="block max-w-[200px] truncate hover:text-accent">
@@ -148,12 +214,15 @@ export default function Executions() {
                         <span className="text-faint">—</span>
                       )}
                     </td>
-                    <td className="px-4 py-2.5">
+                    <td className="px-2 py-2.5">
                       {e.youtubeUploads[0] ? (
                         <PublicationBadge upload={e.youtubeUploads[0]} />
                       ) : (
                         <span className="text-xs text-faint">—</span>
                       )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      <RowActions execution={e} canEdit={canEdit} />
                     </td>
                   </tr>
                 ))}

@@ -3,6 +3,7 @@ import type {
   ExecutionStatus,
   Pricing,
   NodeStatus,
+  NodeStatusDetail,
   PublicationStatus,
   Role,
   TriggerType,
@@ -38,6 +39,13 @@ export interface WorkflowSummary {
   status: WorkflowStatus;
   isDemo: boolean;
   nodeCount: number;
+  /** Editable with the simplified Create Video / Automation form. */
+  studio?: boolean;
+  /** Has an enabled Schedule Trigger (an automation). */
+  hasSchedule?: boolean;
+  scheduleTrigger?: { mode: string; interval: number | null; unit: string | null; cron: string | null; timezone: string | null } | null;
+  /** An enabled YouTube node uploads publicly. */
+  publicUpload?: boolean;
   schedule: { enabled: boolean; description: string | null; nextRunAt: string | null; lastRunAt: string | null } | null;
   lastExecution: { id: string; status: ExecutionStatus; createdAt: string } | null;
   executionCount: number;
@@ -100,6 +108,9 @@ export interface Execution {
 
 export interface ExecutionListItem extends Execution {
   workflow: { id: string; name: string };
+  /** Extra attempts over all nodes (additive list field). */
+  retryCount?: number;
+  failedNodeType?: string | null;
   video: { id: string; title: string } | null;
   youtubeUploads: {
     youtubeVideoId: string | null;
@@ -126,6 +137,10 @@ export interface NodeExecution {
   errorMessage: string | null;
   errorKind: string | null;
   reusedFromId: string | null;
+  /** When a PENDING node waits for a delayed retry: the time of the next attempt. */
+  retryAt?: string | null;
+  /** "retrying", "waiting_for_provider" or "using_fallback". */
+  statusDetail?: NodeStatusDetail | null;
 }
 
 export interface ExecutionLog {
@@ -254,7 +269,97 @@ export interface IntegrationsResponse {
   demoMode: boolean;
   storage: { provider: string; bucket: string | null };
   oauthConfigured: boolean;
+  /** Wikimedia Commons needs no key; only WIKIMEDIA_CONTACT (the value itself is never sent to the browser). */
+  wikimedia?: { contactConfigured: boolean };
   items: IntegrationItem[];
+}
+
+export interface PiperTestStatus {
+  at: string;
+  ok: boolean;
+  kind: 'installation' | 'voice' | 'preview';
+  voiceId: string | null;
+  message: string;
+  durationSeconds: number | null;
+  synthesized: boolean;
+}
+
+export interface PiperStatus {
+  provider: string;
+  type: string;
+  cost: string;
+  apiKeyRequired: false;
+  billingRequired: false;
+  internetRequiredForSynthesis: false;
+  enabled: boolean;
+  state: 'disabled' | 'not_installed' | 'no_voices' | 'untested' | 'connected' | 'error';
+  installed: boolean;
+  runtimeSource: string;
+  version: string | null;
+  pinnedVersion: string;
+  voicesInstalled: number;
+  voiceIds: string[];
+  defaultVoice: string;
+  defaultVoiceInstalled: boolean;
+  lastTest: PiperTestStatus | null;
+  lastSuccessfulTestAt: string | null;
+  lastInstallationCheck: PiperTestStatus | null;
+  limits: { maxCharsPerScene: number; previewMaxChars: number; timeoutMs: number; maxConcurrentJobs: number };
+  busy: { running: number; queued: number };
+  setupCommand: string;
+  setupDoc: string;
+}
+
+export type PiperLicenseClass = 'commercial' | 'attribution' | 'non_commercial' | 'unknown';
+
+export interface PiperVoice {
+  id: string;
+  name: string;
+  languageCode: string;
+  languageName: string;
+  accent: string;
+  quality: string;
+  sizeBytes: number;
+  sampleRate: number | null;
+  numSpeakers: number;
+  license: string;
+  licenseClass: PiperLicenseClass;
+  licenseNote: string;
+  modelCard: string | null;
+  status: 'ok' | 'invalid';
+  problem: string | null;
+  isDefault: boolean;
+}
+
+export interface PiperCatalogVoice {
+  id: string;
+  name: string;
+  languageCode: string;
+  languageName: string;
+  accent: string;
+  quality: string;
+  gender: 'female' | 'male';
+  sizeBytes: number;
+  license: string;
+  licenseClass: PiperLicenseClass;
+  licenseNote: string;
+  installed: boolean;
+}
+
+export interface PiperVoicesResponse {
+  defaultVoice: string;
+  installed: PiperVoice[];
+  catalog: PiperCatalogVoice[];
+}
+
+export interface PiperPreview {
+  id: string;
+  url: string;
+  durationSeconds: number;
+  sampleRate: number;
+  voiceId: string;
+  elapsedMs: number;
+  characters: number;
 }
 
 export interface Topic {
@@ -302,10 +407,16 @@ export interface Brand {
   primaryColor: string;
 }
 
+export interface ProviderPolicy {
+  pixabayAutomatedUse: boolean;
+  pixabayPermissionReference: string;
+}
+
 export interface SettingsResponse {
   mode: ModeConfig;
   pricing: Pricing;
   budget: Budget;
+  providerPolicy: ProviderPolicy;
   brand: Brand;
   environment: { nodeEnv: string; queueDriver: string; storage: string; defaultTimezone: string };
 }
@@ -330,6 +441,41 @@ export interface MediaAsset {
   license: string | null;
   attribution: string | null;
   createdAt: string;
+}
+
+/** An item of the Local Stock Media Library (Settings → Media library). */
+export interface LibraryAsset {
+  id: string;
+  kind: 'CLIP' | 'IMAGE';
+  originalName: string | null;
+  mimeType: string;
+  sizeBytes: number;
+  durationSeconds: number | null;
+  width: number | null;
+  height: number | null;
+  title: string | null;
+  description: string | null;
+  category: string | null;
+  tags: string[];
+  license: string | null;
+  attribution: string | null;
+  sourceUrl: string | null;
+  createdAt: string;
+}
+
+export interface LibrarySummary {
+  videos: number;
+  images: number;
+  landscape: number;
+  portrait: number;
+  square: number;
+  categories: Record<string, { videos: number; images: number }>;
+}
+
+export interface LibraryResponse {
+  items: LibraryAsset[];
+  summary: LibrarySummary;
+  total: number;
 }
 
 export interface HealthResponse {

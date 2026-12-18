@@ -20,6 +20,7 @@ PostgreSQL via Prisma. The schema is defined in [prisma/schema.prisma](../prisma
 | | `NodeExecution` | Per node: status, attempt, input, output, error, progress, timings, `reusedFromId` (checkpoint). |
 | | `ExecutionLog` | Level, message and metadata, redacted before insert. |
 | | `ProviderOperation` | Long-running provider jobs (video generation). The id is stored so polling resumes after restarts. |
+| | `ProviderResponseCache` | Provider search responses cached for 24 hours (required by Pixabay). Public search results only, keyed by a hash of the request without the API key. Expired rows are pruned hourly. |
 | | `ApprovalRequest` | PENDING, APPROVED, REJECTED or REGENERATE, plus reviewer, comment and metadata overrides. |
 | Media | `MediaAsset` | Uploaded music, images and logos, with licence and attribution. |
 | | `GeneratedVideo` | Storage keys for video, thumbnail and subtitles, plus duration, resolution, metadata and status. |

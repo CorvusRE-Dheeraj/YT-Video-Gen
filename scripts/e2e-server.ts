@@ -5,7 +5,7 @@
  */
 import { execSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import EmbeddedPostgres from 'embedded-postgres';
@@ -36,7 +36,22 @@ async function main() {
   execSync('npx prisma migrate deploy', { cwd: root, env: { ...process.env, DATABASE_URL }, stdio: 'pipe' });
 
   const tmp = mkdtempSync(join(tmpdir(), 'studio-e2e-'));
+  // Piper: a throwaway home with one voice, synthesised by the deterministic fake CLI (no Python needed).
+  const piperModels = join(tmp, 'piper', 'models');
+  mkdirSync(piperModels, { recursive: true });
+  writeFileSync(join(piperModels, 'en_US-ljspeech-medium.onnx'), Buffer.alloc(1024 * 1024 + 1));
+  writeFileSync(
+    join(piperModels, 'en_US-ljspeech-medium.onnx.json'),
+    JSON.stringify({
+      audio: { sample_rate: 22050 },
+      num_speakers: 1,
+      language: { code: 'en_US', name_english: 'English', country_english: 'United States' },
+    }),
+  );
+  writeFileSync(join(piperModels, 'en_US-ljspeech-medium.MODEL_CARD'), '# Model card\n* License: public domain\n');
   Object.assign(process.env, {
+    PIPER_HOME: join(tmp, 'piper'),
+    PIPER_DEFAULT_VOICE: 'en_US-ljspeech-medium',
     NODE_ENV: 'test',
     PORT: String(API_PORT),
     DATABASE_URL,
@@ -52,6 +67,7 @@ async function main() {
     WORK_DIR: join(tmp, 'work'),
     GOOGLE_CLIENT_ID: '',
     GOOGLE_CLIENT_SECRET: '',
+    WIKIMEDIA_CONTACT: '',
     LOG_LEVEL: process.env.E2E_LOG_LEVEL ?? 'warn',
   });
 
@@ -60,6 +76,7 @@ async function main() {
   const { createRuntime, startInlineWorker } = await import('../apps/api/src/bootstrap.js');
   const { createApp } = await import('../apps/api/src/app.js');
   const ctx = createContext({ env: loadEnv(process.env) });
+  ctx.piper.useRuntimeForTests({ command: process.execPath, args: [resolve(root, 'tests/fixtures/fake-piper.mjs')] });
   const runtime = createRuntime(ctx);
   const stop = await startInlineWorker(ctx, runtime);
   const server = createApp(ctx, runtime).listen(API_PORT, () => console.log(`E2E API ready on http://localhost:${API_PORT}`));

@@ -1,5 +1,6 @@
 ﻿import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
+import { automationInfo } from '@studio/node-registry';
 import { StudioError, paginationQuerySchema, workflowDefinitionSchema, workflowExportSchema } from '@studio/shared';
 import { z } from 'zod';
 import type { AppContext } from '../context.js';
@@ -79,6 +80,9 @@ export function workflowsRouter(app: AppContext, runtime: ExecutionRuntime): Rou
           status: w.status,
           isDemo: w.isDemo,
           nodeCount: Array.isArray(w.nodes) ? w.nodes.length : 0,
+          // Additive fields for the simplified Create Video / Automation pages (studio, hasSchedule,
+          // scheduleTrigger, publicUpload). Existing clients ignore them.
+          ...automationInfo(definitionOfWorkflow(w)),
           schedule: w.schedule
             ? {
                 enabled: w.schedule.enabled,
@@ -172,7 +176,12 @@ export function workflowsRouter(app: AppContext, runtime: ExecutionRuntime): Rou
       resourceId: wf.id,
       metadata: { activeVersionUpdated: result.activeVersionUpdated },
     });
-    res.json({ workflow: result.workflow, validation: result.validation, activeVersionUpdated: result.activeVersionUpdated });
+    res.json({
+      // `definition` is additive (same shape as GET /workflows/:id) so clients can keep editing the saved state.
+      workflow: { ...result.workflow, definition: definitionOfWorkflow(result.workflow) },
+      validation: result.validation,
+      activeVersionUpdated: result.activeVersionUpdated,
+    });
   });
 
   r.delete('/:id', async (req, res) => {

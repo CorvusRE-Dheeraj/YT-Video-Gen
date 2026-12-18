@@ -12,7 +12,7 @@ import { nextRunTimes, validateWorkflow } from '@studio/workflow-engine';
 import type { AppContext } from '../context.js';
 import { json } from '../lib/prisma.js';
 import { scheduleNodeOf, specForNode, syncSchedule } from '../scheduler/scheduler.js';
-import { getMode } from './system-config.js';
+import { validationOptions } from './media-library.js';
 import { ensureVersion } from './workflow-versions.js';
 
 export function definitionOfWorkflow(w: Pick<Workflow, 'nodes' | 'edges' | 'settings'>): WorkflowDefinition {
@@ -30,9 +30,7 @@ export async function loadWorkflow(app: AppContext, id: string, scope: { ownerId
 }
 
 export async function validateForOwner(app: AppContext, def: unknown, ownerId: string): Promise<ValidationResult> {
-  const mode = await getMode(app);
-  const creds = await app.prisma.credential.findMany({ where: { ownerId }, select: { id: true, provider: true } });
-  return validateWorkflow(def, { demoMode: mode.demoMode, credentials: new Map(creds.map((c) => [c.id, c.provider])) });
+  return validateWorkflow(def, await validationOptions(app, ownerId));
 }
 
 /** Activate: snapshot the draft, mark ACTIVE and register the schedule. */

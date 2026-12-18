@@ -43,7 +43,7 @@ Crash safety: everything needed to continue is in PostgreSQL. `runtime.recover()
 
 ## Media pipeline
 
-`video.generate` produces scene clips (Google video, Pexels or demo cards). `audio.voiceover` produces per-scene audio from Cloud TTS (or demo silence/tones). `video.subtitles` builds SRT/VTT cues. `video.render` then uses FFmpeg to:
+`video.generate` produces scene clips (Google video, Pexels or Pixabay stock media, or demo cards). `audio.voiceover` produces per-scene audio from Cloud TTS (or demo silence/tones). `video.subtitles` builds SRT/VTT cues. `video.render` then uses FFmpeg to:
 
 - normalise each clip to the target resolution and frame rate
 - concatenate the clips with transitions

@@ -1,5 +1,5 @@
 import type { NodeDefinition } from '@studio/node-registry';
-import type { Budget, CredentialProvider, LogLevel, Pricing, WorkflowSettings } from '@studio/shared';
+import type { Budget, CredentialProvider, LogLevel, NodeStatusDetail, Pricing, WorkflowSettings } from '@studio/shared';
 import type { Credential } from '@prisma/client';
 import type { AppContext } from '../context.js';
 
@@ -33,6 +33,12 @@ export interface NodeContext<TConfig = Record<string, unknown>> {
   progress(fraction: number, message?: string): Promise<void>;
   /** Mark the execution as waiting on an external provider (or back to running). */
   setWaitingForProvider(waiting: boolean): Promise<void>;
+  /**
+   * Show a finer status on this (running) node: "waiting_for_provider" while backing off from a
+   * busy provider (also marks the execution WAITING_FOR_PROVIDER), "using_fallback" when substitute
+   * media is used (kept after success), or null to clear.
+   */
+  setStatusDetail(detail: NodeStatusDetail | null): Promise<void>;
   credential<T = Record<string, unknown>>(providers: CredentialProvider[], required: boolean): Promise<ResolvedCredential<T> | null>;
   /** Record usage + cost; throws a budget error first if the limit would be exceeded. */
   chargeUsage(u: {

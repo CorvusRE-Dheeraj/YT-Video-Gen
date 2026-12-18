@@ -33,6 +33,7 @@ export function applyTestEnv(): void {
     WORK_DIR: join(tmp, 'work'),
     GOOGLE_CLIENT_ID: '',
     GOOGLE_CLIENT_SECRET: '',
+    WIKIMEDIA_CONTACT: '',
     LOG_LEVEL: 'silent',
     DEFAULT_TIMEZONE: 'UTC',
   });

@@ -131,7 +131,14 @@ function Inner({ detail }: { detail: Detail }) {
 
   useEffect(() => {
     const s: Record<string, RunState> = {};
-    for (const n of detail.nodes) s[n.nodeId] = { status: n.status, progress: n.progress, error: n.errorMessage };
+    for (const n of detail.nodes)
+      s[n.nodeId] = {
+        status: n.status,
+        progress: n.progress,
+        error: n.errorMessage,
+        detail: n.statusDetail ?? null,
+        retryAt: n.retryAt ?? null,
+      };
     setRunStates(s);
   }, [detail.nodes]);
 
@@ -143,7 +150,16 @@ function Inner({ detail }: { detail: Detail }) {
 
   useEventStream<ExecutionEvent>(live ? `/executions/${detail.id}/events` : null, (ev) => {
     if (ev.type === 'node.status')
-      setRunStates((s) => ({ ...s, [ev.nodeId]: { ...(s[ev.nodeId] ?? {}), status: ev.status, error: ev.errorMessage ?? null } }));
+      setRunStates((s) => ({
+        ...s,
+        [ev.nodeId]: {
+          ...(s[ev.nodeId] ?? {}),
+          status: ev.status,
+          error: ev.errorMessage ?? null,
+          detail: ev.detail ?? null,
+          retryAt: ev.retryAt ?? null,
+        },
+      }));
     if (ev.type === 'node.progress')
       setRunStates((s) => ({
         ...s,

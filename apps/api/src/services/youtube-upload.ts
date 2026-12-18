@@ -162,10 +162,10 @@ async function realUpload(app: AppContext, req: UploadRequest, initial: YouTubeU
     return outcomeFrom(row, how !== 'uploaded');
   };
 
-  // 1. Resume / reconcile an existing session.
+  // 1. Resume / reconcile an existing session: always ask YouTube what it already has before sending anything.
   if (row.uploadSession) {
     const session = encryptor.decrypt(row.uploadSession, aad);
-    const status = await client.queryUploadStatus(session, total);
+    const status = await client.queryUploadStatus(session, total, req.signal);
     if (status.state === 'complete') return complete(status.video, 'reconciled: previous upload had completed');
     if (status.state === 'incomplete') {
       await req.log('info', `Resuming upload at byte ${status.nextByte} of ${total}`);
@@ -196,7 +196,8 @@ async function realUpload(app: AppContext, req: UploadRequest, initial: YouTubeU
   }
 
   // 2. New session. Persist the encrypted URI before sending any bytes.
-  const session = await client.initiateUpload(req.metadata, total);
+  if (req.signal?.aborted) throw new StudioError('cancelled', 'Upload cancelled');
+  const session = await client.initiateUpload(req.metadata, total, 'video/mp4', req.signal);
   row = await prisma.youTubeUpload.update({
     where: { id: row.id },
     data: {
@@ -242,6 +243,20 @@ async function sendBytes(
     return complete(video, 'uploaded');
   } catch (err) {
     const e = toStudioError(err);
+    if (e.kind === 'cancelled') {
+      // The in-flight request was aborted. Some bytes may already be on YouTube's side, so the outcome is not
+      // "failed": keep the session and let any retry reconcile with it first.
+      await app.prisma.youTubeUpload
+        .update({
+          where: { id: row.id },
+          data: {
+            uploadStatus: 'UNCERTAIN',
+            errorMessage: 'Upload cancelled. A retry checks the saved YouTube session before sending anything.',
+          },
+        })
+        .catch(() => undefined);
+      throw e;
+    }
     if (e.kind === 'network' || e.kind === 'timeout' || e.kind === 'provider') {
       // The response may have been lost after the server received everything: ask the session.
       try {
@@ -351,7 +366,10 @@ async function simulateUpload(app: AppContext, req: UploadRequest, row: YouTubeU
   await prisma.youTubeUpload.update({ where: { id: row.id }, data: { uploadStatus: 'UPLOADING' } });
   const firstAttempt = row.attempts === 0;
   for (let p = Math.floor((s.bytesReceived / total) * 4); p < 4; p++) {
-    if (req.signal?.aborted) throw new StudioError('cancelled', 'Upload cancelled');
+    if (req.signal?.aborted) {
+      await save(s, { uploadStatus: 'UNCERTAIN', errorMessage: 'Upload cancelled (simulated). A retry resumes the saved session.' });
+      throw new StudioError('cancelled', 'Upload cancelled');
+    }
     await new Promise((r) => setTimeout(r, 250));
     s.bytesReceived = Math.round(((p + 1) / 4) * total);
     if (firstAttempt && req.demoFailureMode === 'network_error' && p === 1) {

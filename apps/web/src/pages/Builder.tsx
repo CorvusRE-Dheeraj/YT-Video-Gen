@@ -280,7 +280,14 @@ function BuilderInner({ workflow }: { workflow: WorkflowDetail }) {
     if (!exec.data) return;
     const states: Record<string, RunState> = {};
     for (const n of exec.data.nodes)
-      states[n.nodeId] = { status: n.status, progress: n.progress, error: n.errorMessage, durationMs: n.durationMs };
+      states[n.nodeId] = {
+        status: n.status,
+        progress: n.progress,
+        error: n.errorMessage,
+        durationMs: n.durationMs,
+        detail: n.statusDetail ?? null,
+        retryAt: n.retryAt ?? null,
+      };
     ed().setRunStates(states, exec.data.id);
   }, [exec.data, ed]);
 
@@ -300,6 +307,8 @@ function BuilderInner({ workflow }: { workflow: WorkflowDetail }) {
         status: ev.status,
         error: ev.errorMessage ?? null,
         durationMs: ev.durationMs ?? null,
+        detail: ev.detail ?? null,
+        retryAt: ev.retryAt ?? null,
         ...(ev.status !== 'RUNNING' ? { message: null } : {}),
       });
     else if (ev.type === 'node.progress')

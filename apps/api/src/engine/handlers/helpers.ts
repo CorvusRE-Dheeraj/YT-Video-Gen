@@ -24,7 +24,7 @@ export async function saveAsset(
     name: string;
     kind: MediaKind;
     mimeType: string;
-    source: 'generated' | 'stock' | 'demo' | 'uploaded';
+    source: 'generated' | 'stock' | 'demo' | 'uploaded' | 'library';
     license?: string;
     attribution?: string;
     sourceUrl?: string;
@@ -91,6 +91,8 @@ export const clipsSchema = z.array(
     source: z.string(),
     attribution: z.string().nullable(),
     license: z.string().nullable(),
+    /** Source page of stock media (shown to users as attribution). */
+    sourceUrl: z.string().nullable().optional(),
     isDemo: z.boolean(),
   }),
 );
@@ -113,6 +115,50 @@ export function sceneTimeline(
     t += entry.duration;
     return entry;
   });
+}
+
+const DESCRIPTION_MAX_BYTES = 5000;
+/** Generic, because fallback media (e.g. the user's library) can appear next to Commons files; each line names its source. */
+export const MEDIA_CREDITS_HEADER = 'Media credits:';
+
+/**
+ * Append licence credits (e.g. CC BY attribution) to a YouTube description. The credits
+ * are never cut: when the description would exceed YouTube's 5000-byte limit, the
+ * description text is shortened instead. Credit lines already present are not repeated.
+ * Throws when the credits alone do not fit, because publishing without required
+ * attribution is not allowed.
+ */
+export function appendMediaCredits(description: string, creditLines: string[]): string {
+  const clean = (s: string) => s.replace(/[<>]/g, '').trim();
+  const base = clean(description);
+  const lines = [...new Set(creditLines.map(clean).filter(Boolean))].filter((l) => !base.includes(l));
+  if (!lines.length) return base;
+  const block = `${MEDIA_CREDITS_HEADER}\n${lines.map((l) => `• ${l}`).join('\n')}`;
+  const blockBytes = Buffer.byteLength(block, 'utf8');
+  if (blockBytes > DESCRIPTION_MAX_BYTES - 10) {
+    throw new StudioError(
+      'validation',
+      `The required media credits (${blockBytes} bytes) do not fit in YouTube's 5000-byte description limit. Use fewer scenes so fewer credited files are needed.`,
+    );
+  }
+  const room = DESCRIPTION_MAX_BYTES - blockBytes - 2;
+  let head = base;
+  if (Buffer.byteLength(head, 'utf8') > room) {
+    while (head && Buffer.byteLength(`${head}…`, 'utf8') > room) head = head.slice(0, -20);
+    head = `${head.trimEnd()}…`;
+  }
+  return head ? `${head}\n\n${block}` : block;
+}
+
+/** Description with the credit lines produced by a stock provider (visuals.descriptionCredits), if any. */
+export function withMediaCredits(description: string, visuals: unknown): string {
+  const lines = z.array(z.string()).safeParse((visuals as { descriptionCredits?: unknown } | null | undefined)?.descriptionCredits);
+  if (!lines.success || !lines.data.length) return description;
+  try {
+    return appendMediaCredits(description, lines.data);
+  } catch {
+    return description; // the YouTube node enforces the limit with a clear error
+  }
 }
 
 export function optionalVoiceover(ctx: NodeContext): VoiceoverOutput | null {

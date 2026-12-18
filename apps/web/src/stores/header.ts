@@ -24,7 +24,7 @@ export function usePageTitle(title: string, crumbs: Crumb[] = []) {
   const key = JSON.stringify(crumbs);
   useEffect(() => {
     setHeader(title, crumbs);
-    document.title = title ? `${title} · AI Workflow Studio` : 'AI Workflow Automation Studio';
+    document.title = title ? `${title} · AI Video Studio` : 'AI Video Studio';
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [title, key, setHeader]);
 }

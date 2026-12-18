@@ -10,7 +10,18 @@ import { ownerScope, paginated, param, parse, user } from '../http/util.js';
 import { safeEqual } from '../security/crypto.js';
 import { hashPassword, passwordPolicyError } from '../security/password.js';
 import { audit } from '../services/audit.js';
-import { getBudget, getMode, getPricing, modeSchema, setBudget, setMode, setPricing } from '../services/system-config.js';
+import {
+  getBudget,
+  getMode,
+  getPricing,
+  getProviderPolicy,
+  modeSchema,
+  providerPolicySchema,
+  setBudget,
+  setMode,
+  setPricing,
+  setProviderPolicy,
+} from '../services/system-config.js';
 
 const brandSchema = z.object({
   brandName: z.string().trim().max(120).default(''),
@@ -34,16 +45,18 @@ export function settingsRouter(app: AppContext): Router {
   const r = Router();
 
   r.get('/settings', requireRole('VIEWER'), async (req, res) => {
-    const [mode, pricing, budget, brand] = await Promise.all([
+    const [mode, pricing, budget, providerPolicy, brand] = await Promise.all([
       getMode(app),
       getPricing(app),
       getBudget(app),
+      getProviderPolicy(app),
       app.prisma.brandSettings.findUnique({ where: { ownerId: user(req).id } }),
     ]);
     res.json({
       mode,
       pricing,
       budget,
+      providerPolicy,
       brand: brand ?? brandSchema.parse({}),
       environment: {
         nodeEnv: app.env.NODE_ENV,
@@ -78,6 +91,18 @@ export function settingsRouter(app: AppContext): Router {
     const budget = await setBudget(app, parse(budgetSchema, req.body), user(req).id);
     await audit(app, { userId: user(req).id, action: 'settings.budget', resourceType: 'system', metadata: budget });
     res.json(budget);
+  });
+
+  r.put('/settings/provider-policy', requireRole('ADMIN'), async (req, res) => {
+    const before = await getProviderPolicy(app);
+    const policy = await setProviderPolicy(app, parse(providerPolicySchema, req.body), user(req).id);
+    await audit(app, {
+      userId: user(req).id,
+      action: 'settings.provider_policy',
+      resourceType: 'system',
+      metadata: { pixabayAutomatedUse: { from: before.pixabayAutomatedUse, to: policy.pixabayAutomatedUse } },
+    });
+    res.json(policy);
   });
 
   r.put('/settings/brand', requireRole('EDITOR'), async (req, res) => {

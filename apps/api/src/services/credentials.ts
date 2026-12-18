@@ -3,6 +3,7 @@ import {
   GeminiContentProvider,
   GoogleTtsClient,
   PexelsClient,
+  PixabayClient,
   S3StorageProvider,
   YouTubeClient,
   refreshAccessToken,
@@ -24,6 +25,12 @@ export const credentialDataSchemas = {
   gemini: z.object({ apiKey: z.string().min(10).max(200) }),
   google_tts: z.object({ apiKey: z.string().min(10).max(200) }),
   pexels: z.object({ apiKey: z.string().min(10).max(200) }),
+  pixabay: z.object({
+    apiKey: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9-]{10,100}$/, 'A Pixabay API key contains only letters, digits and dashes'),
+  }),
   s3: z.object({
     bucket: z.string().min(3).max(63),
     region: z.string().min(1).max(40).default('auto'),
@@ -46,7 +53,7 @@ export const credentialDataSchemas = {
 export type CredentialData<P extends CredentialProvider> = z.infer<(typeof credentialDataSchemas)[P]>;
 
 /** Providers that can be created from the Credentials form (YouTube only via OAuth). */
-export const MANUAL_PROVIDERS = ['gemini', 'google_tts', 'pexels', 's3', 'http_header'] as const;
+export const MANUAL_PROVIDERS = ['gemini', 'google_tts', 'pexels', 'pixabay', 's3', 'http_header'] as const;
 
 const aad = (ownerId: string, provider: string) => `credential:${ownerId}:${provider}`;
 
@@ -195,6 +202,12 @@ export async function testCredential(ctx: AppContext, cred: Credential): Promise
       case 'pexels': {
         const d = decryptCredential<'pexels'>(ctx, cred);
         message = await new PexelsClient(d.apiKey).test();
+        break;
+      }
+      case 'pixabay': {
+        // One small search request through the shared per-key rate limiter.
+        const d = decryptCredential<'pixabay'>(ctx, cred);
+        message = await new PixabayClient(d.apiKey).test();
         break;
       }
       case 's3': {

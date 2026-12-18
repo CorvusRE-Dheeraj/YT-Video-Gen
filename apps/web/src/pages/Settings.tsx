@@ -4,6 +4,7 @@ import { AlertTriangle, CheckCircle2, Trash2, Upload, XCircle } from 'lucide-rea
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import { toast } from 'sonner';
+import { StockLibrarySection } from '../components/media-library';
 import { ConfirmDialog, Dialog } from '../components/ui/dialog';
 import {
   Badge,
@@ -25,7 +26,17 @@ import { useCan, useMe } from '../hooks/auth';
 import { useMediaAssets, useSettings } from '../hooks/queries';
 import { api, errorMessage } from '../lib/api';
 import { formatBytes, formatDateTime } from '../lib/format';
-import type { Brand, Budget, HealthResponse, MediaAsset, ModeConfig, Paginated, Pricing, SettingsResponse } from '../lib/types';
+import type {
+  Brand,
+  Budget,
+  HealthResponse,
+  MediaAsset,
+  ModeConfig,
+  Paginated,
+  Pricing,
+  ProviderPolicy,
+  SettingsResponse,
+} from '../lib/types';
 import { usePageTitle } from '../stores/header';
 
 type Tab = 'general' | 'pricing' | 'budget' | 'brand' | 'media' | 'users' | 'audit' | 'system';
@@ -103,6 +114,7 @@ function GeneralTab({ s, isAdmin }: { s: SettingsResponse; isAdmin: boolean }) {
           {!isAdmin ? <p className="text-xs text-faint">Only administrators can change the mode.</p> : null}
         </div>
       </Card>
+      <StockPolicyCard s={s} isAdmin={isAdmin} />
       <Card>
         <CardHeader title="Environment" description="Read-only server configuration (from .env)." />
         <dl className="grid grid-cols-2 gap-px bg-line text-sm md:grid-cols-4">
@@ -129,12 +141,89 @@ function GeneralTab({ s, isAdmin }: { s: SettingsResponse; isAdmin: boolean }) {
   );
 }
 
+/**
+ * Pixabay's API documentation says the API "is made for real human requests; do not
+ * send lots of automated queries". Scheduled and webhook runs therefore stay off for
+ * Pixabay until an admin records that Pixabay granted permission.
+ */
+function StockPolicyCard({ s, isAdmin }: { s: SettingsResponse; isAdmin: boolean }) {
+  const save = useSave<ProviderPolicy>('/settings/provider-policy', 'Stock media policy');
+  const [reference, setReference] = useState(s.providerPolicy.pixabayPermissionReference);
+  const [confirmEnable, setConfirmEnable] = useState(false);
+  useEffect(() => setReference(s.providerPolicy.pixabayPermissionReference), [s.providerPolicy.pixabayPermissionReference]);
+  const enabled = s.providerPolicy.pixabayAutomatedUse;
+  return (
+    <Card>
+      <CardHeader
+        title="Stock media usage policy"
+        description="Pixabay's API is meant for human-initiated requests. Runs you start (Execute, Retry, Regenerate) may always use Pixabay."
+      />
+      <div className="space-y-4 p-4">
+        <div className="flex items-start justify-between gap-4 rounded-lg border border-line p-4">
+          <div>
+            <p className="flex items-center gap-2 text-sm font-medium">
+              Pixabay in scheduled and webhook runs
+              {enabled ? <Badge tone="warning">Allowed</Badge> : <Badge tone="neutral">Disabled</Badge>}
+            </p>
+            <p className="mt-2 max-w-2xl text-sm text-muted">
+              Pixabay's API documentation asks for real human requests and no automated queries or mass downloads. Keep this off unless
+              Pixabay has given you written permission for automated use. While it is off, scheduled and webhook runs that use Pixabay stop
+              with a clear message instead of searching.
+            </p>
+            {enabled && s.providerPolicy.pixabayPermissionReference ? (
+              <p className="mt-2 text-xs text-faint">Permission on record: {s.providerPolicy.pixabayPermissionReference}</p>
+            ) : null}
+          </div>
+          <Switch
+            checked={enabled}
+            disabled={!isAdmin || save.isPending}
+            label="Allow Pixabay in scheduled and webhook runs"
+            onCheckedChange={(on) =>
+              on ? setConfirmEnable(true) : save.mutate({ pixabayAutomatedUse: false, pixabayPermissionReference: reference })
+            }
+          />
+        </div>
+        {!isAdmin ? <p className="text-xs text-faint">Only administrators can change this policy.</p> : null}
+      </div>
+      <Dialog
+        open={confirmEnable}
+        onOpenChange={setConfirmEnable}
+        title="Allow automated Pixabay use?"
+        description="Only enable this if Pixabay has granted permission for automated (scheduled or webhook) use of its API."
+        footer={
+          <Button
+            variant="primary"
+            disabled={reference.trim().length < 3}
+            loading={save.isPending}
+            onClick={() =>
+              save.mutate(
+                { pixabayAutomatedUse: true, pixabayPermissionReference: reference.trim() },
+                { onSuccess: () => setConfirmEnable(false) },
+              )
+            }
+          >
+            I have Pixabay's permission
+          </Button>
+        }
+      >
+        <Field
+          label="Where is the permission documented?"
+          htmlFor="pixabay-permission"
+          help="For example the date and sender of Pixabay's approval email. Stored with the setting and in the audit log."
+        >
+          <Input id="pixabay-permission" value={reference} maxLength={300} onChange={(e) => setReference(e.target.value)} />
+        </Field>
+      </Dialog>
+    </Card>
+  );
+}
+
 const PRICE_FIELDS: { key: keyof Pricing; label: string; help: string }[] = [
   { key: 'geminiInputPer1MTokens', label: 'Gemini input, per 1M tokens', help: 'For the text model in use' },
   { key: 'geminiOutputPer1MTokens', label: 'Gemini output, per 1M tokens', help: '' },
   { key: 'videoGenerationPerSecond', label: 'Video generation, per generated second', help: '' },
   { key: 'ttsPer1MCharacters', label: 'Text-to-Speech, per 1M characters', help: 'Depends on voice tier' },
-  { key: 'stockMediaPerRequest', label: 'Stock media, per request', help: 'Pexels is free: 0' },
+  { key: 'stockMediaPerRequest', label: 'Stock media, per request', help: 'Pexels and Pixabay are free: 0' },
   { key: 'storagePerGbMonth', label: 'Storage, per GB-month', help: 'Informational' },
 ];
 
@@ -361,6 +450,8 @@ function MediaTab({ canEdit }: { canEdit: boolean }) {
   });
   return (
     <div className="space-y-4">
+      <StockLibrarySection canEdit={canEdit} />
+      <h2 className="pt-4 text-sm font-semibold text-fg">Music, logos and thumbnail images</h2>
       {canEdit ? (
         <Card>
           <CardHeader
@@ -404,7 +495,7 @@ function MediaTab({ canEdit }: { canEdit: boolean }) {
         </Card>
       ) : null}
       <Card>
-        <CardHeader title="Media library" />
+        <CardHeader title="Music and brand media" />
         {media.isLoading ? (
           <LoadingBlock />
         ) : !media.data?.length ? (

@@ -36,6 +36,8 @@ const schema = z
     GOOGLE_CLIENT_ID: z.string().optional().default(''),
     GOOGLE_CLIENT_SECRET: z.string().optional().default(''),
     GOOGLE_REDIRECT_URI: z.string().optional().default(''),
+    /** Contact (email or website) for the Wikimedia User-Agent; required by the Wikimedia Commons provider in real mode. */
+    WIKIMEDIA_CONTACT: z.string().trim().max(200).optional().default(''),
     STORAGE_PROVIDER: z.enum(['local', 's3']).default('local'),
     STORAGE_LOCAL_ROOT: z.string().default('./storage'),
     STORAGE_BUCKET: z.string().optional().default(''),
@@ -47,6 +49,30 @@ const schema = z
     FFPROBE_PATH: z.string().optional().default(''),
     FONT_FILE: z.string().optional().default(''),
     WORK_DIR: z.string().default('./.local/work'),
+    /** Piper local text-to-speech (free, offline). Relative paths are resolved from the repository root. */
+    PIPER_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
+      .transform((v) => v === 'true' || v === '1'),
+    /** Folder created by `npm run setup:piper` (venv/, models/, temp/). */
+    PIPER_HOME: z.string().default('./.local/piper'),
+    /** Empty = <PIPER_HOME>/models. */
+    PIPER_MODELS_DIR: z.string().optional().default(''),
+    /** Empty = the project venv. Otherwise a python interpreter (runs `-m piper_tts`) or a `piper` executable. */
+    PIPER_EXECUTABLE: z.string().optional().default(''),
+    PIPER_DEFAULT_VOICE: z
+      .string()
+      .regex(/^[a-z]{2,3}_[A-Z]{2}-[a-z0-9_]{1,40}-(x_low|low|medium|high)$/, 'Use a Piper voice id such as en_US-ljspeech-medium')
+      .default('en_US-ljspeech-medium'),
+    PIPER_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(5_000)
+      .max(30 * 60_000)
+      .default(120_000),
+    PIPER_MAX_CONCURRENT_JOBS: z.coerce.number().int().min(1).max(8).default(1),
+    /** Maximum narration characters per scene (and per preview: min(this, 600)). */
+    PIPER_MAX_CHARS: z.coerce.number().int().min(100).max(20_000).default(5_000),
     /** Initial value for the runtime demo/real switch (stored in the database after first boot). */
     DEMO_MODE: z
       .enum(['true', 'false', '1', '0'])

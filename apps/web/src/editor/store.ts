@@ -9,7 +9,7 @@ import {
   type NodeChange,
 } from '@xyflow/react';
 import { defaultNodeConfig, getNodeDefinition } from '@studio/node-registry';
-import type { NodeStatus, ValidationIssue, WorkflowDefinition, WorkflowSettings } from '@studio/shared';
+import type { NodeStatus, NodeStatusDetail, ValidationIssue, WorkflowDefinition, WorkflowSettings } from '@studio/shared';
 import { create } from 'zustand';
 import { layoutGraph } from './layout';
 
@@ -32,6 +32,10 @@ export interface RunState {
   message?: string | null;
   error?: string | null;
   durationMs?: number | null;
+  /** Finer status: "retrying", "waiting_for_provider" or "using_fallback". */
+  detail?: NodeStatusDetail | null;
+  /** ISO time of the next attempt of a delayed retry. */
+  retryAt?: string | null;
 }
 
 interface Snapshot {

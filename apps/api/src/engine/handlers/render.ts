@@ -17,7 +17,16 @@ import {
   validateRender,
 } from '../../media/pipeline.js';
 import { success, type NodeHandler } from '../types.js';
-import { clipsSchema, fetchToWorkDir, frameFor, optionalVoiceover, requireContent, saveAsset, sceneTimeline } from './helpers.js';
+import {
+  clipsSchema,
+  fetchToWorkDir,
+  frameFor,
+  optionalVoiceover,
+  requireContent,
+  saveAsset,
+  sceneTimeline,
+  withMediaCredits,
+} from './helpers.js';
 
 interface RenderCfg {
   quality: 'draft' | 'standard' | 'high';
@@ -88,7 +97,7 @@ export const renderHandler: NodeHandler = async (ctx) => {
       executionId: ctx.executionId,
       workflowId: ctx.workflowId,
       title: content.title,
-      description: content.description,
+      description: withMediaCredits(content.description, ctx.input.visuals),
       script: content.script,
       tags: json(content.tags),
       videoPath: '',
@@ -251,7 +260,14 @@ export const renderHandler: NodeHandler = async (ctx) => {
 
   const exec = await prisma.execution.findUnique({ where: { id: ctx.executionId }, select: { estimatedCost: true } });
   const sources = {
-    visuals: clips.map((c) => ({ sceneId: c.sceneId, source: c.source, attribution: c.attribution, license: c.license, isDemo: c.isDemo })),
+    visuals: clips.map((c) => ({
+      sceneId: c.sceneId,
+      source: c.source,
+      attribution: c.attribution,
+      license: c.license,
+      ...(c.sourceUrl ? { sourceUrl: c.sourceUrl } : {}),
+      isDemo: c.isDemo,
+    })),
     voice: voice ? { provider: voice.provider, isDemo: voice.isDemo } : null,
     music: music ? { kind: music.kind, license: music.license ?? null, attribution: music.attribution ?? null } : null,
     captions: subs ? { burned: burn, timing: 'estimated within scenes' } : null,

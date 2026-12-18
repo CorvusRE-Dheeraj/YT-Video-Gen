@@ -405,6 +405,10 @@ model NodeExecution {
   errorKind    String?
   /// Set when the output was reused from a previous execution's checkpoint.
   reusedFromId String?
+  /// PENDING node scheduled for a delayed retry: not dispatched (nor re-enqueued by recovery) before this time.
+  retryAt      DateTime?  @db.Timestamptz(3)
+  /// Finer status shown in the UI: "retrying", "waiting_for_provider" or "using_fallback".
+  statusDetail String?
   createdAt    DateTime   @default(now()) @db.Timestamptz(3)
   updatedAt    DateTime   @updatedAt @db.Timestamptz(3)
 
@@ -447,6 +451,21 @@ model ProviderOperation {
   @@unique([executionId, nodeId, operationKey])
 }
 
+/// Cached provider API responses (e.g. Pixabay requires caching search requests for 24 hours).
+/// Holds public search results only; never credentials or request URLs (which may contain keys).
+model ProviderResponseCache {
+  id        String   @id @default(cuid())
+  provider  String
+  /// sha256 of the normalised request without the API key.
+  cacheKey  String
+  response  Json
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt DateTime @db.Timestamptz(3)
+
+  @@unique([provider, cacheKey])
+  @@index([expiresAt])
+}
+
 model ApprovalRequest {
   id               String          @id @default(cuid())
   executionId      String
@@ -485,15 +504,21 @@ model MediaAsset {
   durationSeconds Float?
   width           Int?
   height          Int?
-  /// generated | uploaded | stock | demo
+  /// generated | uploaded | stock | demo | library (Local Stock Media Library)
   source          String
   license         String?
   attribution     String?
   sourceUrl       String?
+  /// Local Stock Media Library metadata (used to match media to scene descriptions).
+  title           String?
+  description     String?
+  category        String?
+  tags            String[]   @default([])
   isDemo          Boolean    @default(false)
   createdAt       DateTime   @default(now()) @db.Timestamptz(3)
 
   @@index([ownerId, kind])
+  @@index([ownerId, source])
   @@index([executionId])
 }
 

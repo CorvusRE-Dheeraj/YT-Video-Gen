@@ -18,6 +18,7 @@ import { dashboardRouter, healthRouter } from './routes/dashboard.js';
 import { executionsRouter } from './routes/executions.js';
 import { integrationsRouter } from './routes/integrations.js';
 import { mediaRouter } from './routes/media.js';
+import { mediaLibraryRouter } from './routes/media-library.js';
 import { promptsRouter } from './routes/prompts.js';
 import { settingsRouter, webhooksRouter } from './routes/settings.js';
 import { videosRouter } from './routes/videos.js';
@@ -99,6 +100,7 @@ export function createApp(app: AppContext, runtime: ExecutionRuntime): Express {
   server.use('/api/credentials', credentialsRouter(app));
   server.use('/api/videos', videosRouter(app, runtime));
   server.use('/api/media', mediaRouter(app));
+  server.use('/api/media-library', mediaLibraryRouter(app));
   server.use('/api', dashboardRouter(app));
   server.use('/api', settingsRouter(app));
 

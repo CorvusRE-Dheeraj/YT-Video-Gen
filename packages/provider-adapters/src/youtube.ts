@@ -64,21 +64,66 @@ export interface TokenResponse {
   token_type: string;
 }
 
+/**
+ * Human-readable explanation for an OAuth 2.0 error code, either from the `error` query
+ * parameter of the redirect or from the token endpoint (RFC 6749 §4.1.2.1 / §5.2 plus the
+ * Google-specific codes listed at https://developers.google.com/identity/protocols/oauth2/web-server,
+ * checked 2026-12-09). Never includes secrets: only the code itself is inspected.
+ */
+export function describeOAuthError(code: string | undefined): string {
+  switch ((code ?? '').trim()) {
+    case 'access_denied':
+      return 'Access was denied on the Google consent screen. Click Connect again and allow both YouTube permissions.';
+    case 'admin_policy_enforced':
+      return 'Your Google Workspace administrator blocks this app or these YouTube scopes for your account.';
+    case 'org_internal':
+      return 'The OAuth consent screen is set to "Internal", so only accounts in that Google Workspace organisation can sign in.';
+    case 'invalid_scope':
+      return 'Google rejected the requested scopes. Make sure youtube.upload and youtube.readonly are added to the OAuth consent screen.';
+    case 'unauthorized_client':
+      return 'This OAuth client is not allowed to use this flow. Use an OAuth client of type "Web application".';
+    case 'invalid_client':
+      return 'Google rejected the OAuth client. Check GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env (copy them again from Google Cloud Console), then restart the API.';
+    case 'invalid_grant':
+      return 'The authorisation code expired or was already used (or the PKCE check failed). Click Connect YouTube channel again.';
+    case 'redirect_uri_mismatch':
+      return 'The redirect URI does not match the one registered for this OAuth client. Register exactly the URI the API uses (see docs/connecting-real-services.md).';
+    case 'consent_required':
+    case 'interaction_required':
+    case 'login_required':
+      return 'Google needs you to sign in and grant consent again. Click Connect YouTube channel again.';
+    case 'temporarily_unavailable':
+    case 'server_error':
+      return 'Google sign-in is temporarily unavailable. Try again in a few minutes.';
+    default:
+      return 'Google authorisation failed. Click Connect YouTube channel to try again.';
+  }
+}
+
+const OAUTH_TOKEN_ERRORS = ['invalid_client', 'invalid_grant', 'redirect_uri_mismatch', 'unauthorized_client', 'invalid_scope'] as const;
+
 export async function exchangeCode(cfg: OAuthClientConfig, code: string, codeVerifier: string): Promise<TokenResponse> {
-  return fetchJson<TokenResponse>(TOKEN_URL, {
-    provider: 'Google OAuth',
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      code,
-      client_id: cfg.clientId,
-      client_secret: cfg.clientSecret,
-      redirect_uri: cfg.redirectUri,
-      grant_type: 'authorization_code',
-      code_verifier: codeVerifier,
-    }).toString(),
-    timeoutMs: 20_000,
-  });
+  try {
+    return await fetchJson<TokenResponse>(TOKEN_URL, {
+      provider: 'Google OAuth',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code,
+        client_id: cfg.clientId,
+        client_secret: cfg.clientSecret,
+        redirect_uri: cfg.redirectUri,
+        grant_type: 'authorization_code',
+        code_verifier: codeVerifier,
+      }).toString(),
+      timeoutMs: 20_000,
+    });
+  } catch (err) {
+    // The token endpoint answers 400/401 with {"error":"invalid_client" | "invalid_grant" | ...}.
+    const known = err instanceof StudioError ? OAUTH_TOKEN_ERRORS.find((c) => err.message.includes(c)) : undefined;
+    if (known) throw new StudioError('auth', describeOAuthError(known), { cause: err, code: known });
+    throw err;
+  }
 }
 
 export async function refreshAccessToken(cfg: Omit<OAuthClientConfig, 'redirectUri'>, refreshToken: string): Promise<TokenResponse> {
@@ -175,7 +220,7 @@ export class YouTubeClient {
   }
 
   /** Step 1 of a resumable upload: create a session and return its URI. */
-  async initiateUpload(meta: UploadMetadata, sizeBytes: number, mimeType = 'video/mp4'): Promise<string> {
+  async initiateUpload(meta: UploadMetadata, sizeBytes: number, mimeType = 'video/mp4', signal?: AbortSignal): Promise<string> {
     const body = {
       snippet: {
         title: meta.title,
@@ -202,6 +247,7 @@ export class YouTubeClient {
       },
       body: JSON.stringify(body),
       timeoutMs: 30_000,
+      ...(signal ? { signal } : {}),
     });
     await ensureOk(res, 'YouTube');
     const location = res.headers.get('location');
@@ -210,12 +256,13 @@ export class YouTubeClient {
   }
 
   /** Ask the upload server how much of the file it has (used to resume and to reconcile lost responses). */
-  async queryUploadStatus(sessionUri: string, totalBytes: number): Promise<UploadStatusResult> {
+  async queryUploadStatus(sessionUri: string, totalBytes: number, signal?: AbortSignal): Promise<UploadStatusResult> {
     const res = await providerFetch(sessionUri, {
       provider: 'YouTube',
       method: 'PUT',
       headers: { ...(await this.auth()), 'Content-Length': '0', 'Content-Range': `bytes */${totalBytes}` },
       timeoutMs: 30_000,
+      ...(signal ? { signal } : {}),
     });
     if (res.status === 200 || res.status === 201) return { state: 'complete', video: (await res.json()) as VideoResource };
     if (res.status === 308) return { state: 'incomplete', nextByte: nextByteFromRange(res.headers.get('range')) };
@@ -234,9 +281,12 @@ export class YouTubeClient {
     filePath: string,
     totalBytes: number,
     startByte: number,
-    opts: { chunkSize?: number; onProgress?: (uploaded: number) => void; signal?: AbortSignal } = {},
+    opts: { chunkSize?: number; chunkTimeoutMs?: number; onProgress?: (uploaded: number) => void; signal?: AbortSignal } = {},
   ): Promise<VideoResource> {
     const chunkSize = opts.chunkSize ?? 8 * 1024 * 1024;
+    // A chunk that makes no progress within this time is aborted as a `timeout` (retryable: the next attempt
+    // asks the session how much arrived and resumes from there).
+    const chunkTimeoutMs = opts.chunkTimeoutMs ?? 300_000;
     if (chunkSize % (256 * 1024) !== 0) throw new Error('Chunk size must be a multiple of 256 KiB');
     let offset = startByte;
     while (offset < totalBytes) {
@@ -253,7 +303,7 @@ export class YouTubeClient {
           'Content-Type': 'video/mp4',
         },
         body: new Uint8Array(chunk),
-        timeoutMs: 300_000,
+        timeoutMs: chunkTimeoutMs,
         ...(opts.signal ? { signal: opts.signal } : {}),
       });
       if (res.status === 200 || res.status === 201) {
@@ -269,7 +319,7 @@ export class YouTubeClient {
       throw new StudioError('provider', `YouTube: unexpected status ${res.status} during upload`);
     }
     // Everything was already uploaded; ask the server for the final resource.
-    const status = await this.queryUploadStatus(sessionUri, totalBytes);
+    const status = await this.queryUploadStatus(sessionUri, totalBytes, opts.signal);
     if (status.state === 'complete') return status.video;
     throw new StudioError('uncertain', 'YouTube: all bytes sent but upload is not complete');
   }

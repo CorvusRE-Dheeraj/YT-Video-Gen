@@ -1,11 +1,12 @@
 ﻿import { mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { Execution, NodeExecution, Prisma, TriggerType, WorkflowVersion } from '@prisma/client';
-import { getNodeDefinition, parseNodeConfig } from '@studio/node-registry';
+import { getNodeDefinition, parseNodeConfig, retryPolicyFor } from '@studio/node-registry';
 import {
   type ExecutionStatus,
   type LogLevel,
   type NodeStatus,
+  type NodeStatusDetail,
   StudioError,
   TERMINAL_EXECUTION_STATUSES,
   type WorkflowDefinition,
@@ -29,7 +30,9 @@ import {
 import type { AppContext } from '../context.js';
 import { logger } from '../lib/logger.js';
 import { isUniqueViolation, json } from '../lib/prisma.js';
+import { InlineDispatcher } from '../queues/dispatcher.js';
 import { decryptCredential } from '../services/credentials.js';
+import { validationOptions } from '../services/media-library.js';
 import { notify } from '../services/notifications.js';
 import { getBudget, getMode, getPricing } from '../services/system-config.js';
 import { assertWithinBudget, recordUsage, videosGeneratedToday } from '../services/usage.js';
@@ -39,6 +42,15 @@ import type { NodeContext, NodeHandler } from './types.js';
 const TERMINAL = new Set<ExecutionStatus>(TERMINAL_EXECUTION_STATUSES);
 const NODE_DONE = new Set<NodeStatus>(['SUCCESS', 'SKIPPED', 'FAILED', 'CANCELLED']);
 const APPROVAL_LOCK_MS = 7 * 24 * 3600_000;
+/** How often a worker running a node refreshes the node row (proof that it is alive) and checks for cancellation. */
+export const NODE_HEARTBEAT_MS = 20_000;
+/** A RUNNING node whose row has not been refreshed for this long has lost its worker (crash, restart, DB outage). */
+export const STALE_NODE_MS = 2 * 60_000;
+const CANCEL_POLL_MS = 3_000;
+/** Recovery re-dispatches a delayed retry this long after its retryAt (the in-process timer normally fires first). */
+const RETRY_GRACE_MS = 30_000;
+/** A job that arrives more than this before the node's retryAt is early (e.g. a duplicate) and is ignored. */
+const RETRY_EARLY_TOLERANCE_MS = 1_000;
 
 export interface CreateExecutionParams {
   workflowId: string;
@@ -77,10 +89,23 @@ function scrub<T>(value: T): T {
 }
 
 export class ExecutionRuntime {
+  /** Nodes running in this process, keyed `executionId:nodeId`, so a cancel can abort them immediately. */
+  private readonly running = new Map<string, AbortController>();
+
   constructor(
     private readonly app: AppContext,
     private readonly handlers: Record<string, NodeHandler>,
   ) {}
+
+  /** True when a node of this execution is running in this process. */
+  ownsRunningNode(executionId: string, nodeId: string): boolean {
+    return this.running.has(`${executionId}:${nodeId}`);
+  }
+
+  /** A RUNNING node that no live worker is refreshing (its worker crashed, restarted or lost the database). */
+  private isOrphaned(executionId: string, n: Pick<NodeExecution, 'nodeId' | 'status' | 'updatedAt'>, staleMs = STALE_NODE_MS): boolean {
+    return n.status === 'RUNNING' && !this.ownsRunningNode(executionId, n.nodeId) && Date.now() - n.updatedAt.getTime() > staleMs;
+  }
 
   // -------------------------------------------------------------------------
   // Creation
@@ -126,8 +151,8 @@ export class ExecutionRuntime {
       }
     };
 
-    const creds = await prisma.credential.findMany({ where: { ownerId: workflow.ownerId }, select: { id: true, provider: true } });
-    const validation = validateWorkflow(def, { demoMode: mode.demoMode, credentials: new Map(creds.map((c) => [c.id, c.provider])) });
+    // Same checks as the editor's Validate button, including the Local Stock Media Library contents.
+    const validation = validateWorkflow(def, await validationOptions(this.app, workflow.ownerId, mode.demoMode));
     const trigger = selectTrigger(buildGraph(def), p.triggerType, p.triggerNodeId);
     if (!validation.valid || !trigger) {
       const msg = !trigger
@@ -386,24 +411,49 @@ export class ExecutionRuntime {
     if (NODE_DONE.has(row.status)) return this.advance(executionId);
     if (row.status === 'WAITING') return;
     if (row.attempt >= attempt) return; // duplicate / stale job
+    // A delayed retry is not run early (duplicate job or recovery race); its own timer or recovery brings it back.
+    if (row.status === 'PENDING' && row.retryAt && row.retryAt.getTime() > Date.now() + RETRY_EARLY_TOLERANCE_MS) return;
 
     const claimed = await prisma.nodeExecution.updateMany({
       where: { id: row.id, status: { in: ['PENDING', 'RUNNING'] }, attempt: { lt: attempt } },
-      data: { status: 'RUNNING', attempt, startedAt: new Date(), errorMessage: null, errorKind: null, progress: 0 },
+      data: {
+        status: 'RUNNING',
+        attempt,
+        startedAt: new Date(),
+        errorMessage: null,
+        errorKind: null,
+        progress: 0,
+        retryAt: null,
+        statusDetail: null,
+      },
     });
     if (claimed.count === 0) return;
-    await this.publishNode(execution, nodeId, node.type, 'RUNNING');
-    await this.extendLock(execution, def.settings.executionTimeoutMinutes * 60_000);
+    if (execution.status === 'WAITING_FOR_PROVIDER') {
+      // The delayed retry is starting: the execution is running again.
+      const resumed = await prisma.execution.updateMany({
+        where: { id: executionId, status: 'WAITING_FOR_PROVIDER' },
+        data: { status: 'RUNNING' },
+      });
+      if (resumed.count) {
+        const u = await prisma.execution.findUnique({ where: { id: executionId } });
+        if (u) await this.publishStatus(u);
+      }
+    }
+    const detail: { value: NodeStatusDetail | null } = { value: null };
+    const controller = new AbortController();
+    const runKey = `${executionId}:${nodeId}`;
+    this.running.set(runKey, controller);
 
     const input = buildNodeInput(plan, nodeId, states);
     const triggerRow = execution.nodes.find((n) => n.nodeId === execution.triggerNodeId);
     const started = Date.now();
-    const controller = new AbortController();
     const workDir = path.join(this.app.workDir, executionId, `${nodeId}-${attempt}`);
     let timeout: NodeJS.Timeout | undefined;
     let cancelPoll: NodeJS.Timeout | undefined;
 
     try {
+      await this.publishNode(execution, nodeId, node.type, 'RUNNING');
+      await this.extendLock(execution, def.settings.executionTimeoutMinutes * 60_000);
       const parsed = parseNodeConfig(node.type, node.data.config);
       if (!parsed.success) throw new StudioError('validation', `Invalid configuration: ${parsed.issues[0]?.message ?? 'invalid'}`);
       const templatedKeys = nodeDef.fields.filter((f) => f.templated).map((f) => f.key);
@@ -436,6 +486,7 @@ export class ExecutionRuntime {
         budget,
         signal: controller.signal,
         workDir,
+        detail,
       });
 
       timeout = setTimeout(
@@ -443,6 +494,8 @@ export class ExecutionRuntime {
           controller.abort(new StudioError('timeout', `${nodeDef.displayName} timed out after ${Math.round(nodeDef.timeoutMs / 1000)}s`)),
         nodeDef.timeoutMs,
       );
+      // Cancellation check (another process may have requested it) and heartbeat (proves this worker is alive).
+      let lastBeat = Date.now();
       cancelPoll = setInterval(() => {
         void prisma.execution
           .findUnique({ where: { id: executionId }, select: { cancelRequested: true } })
@@ -450,7 +503,13 @@ export class ExecutionRuntime {
             if (e?.cancelRequested) controller.abort(new StudioError('cancelled', 'Cancelled by user'));
           })
           .catch(() => undefined);
-      }, 3000);
+        if (Date.now() - lastBeat >= NODE_HEARTBEAT_MS) {
+          lastBeat = Date.now();
+          void prisma.nodeExecution
+            .updateMany({ where: { id: row.id, status: 'RUNNING', attempt }, data: { updatedAt: new Date() } })
+            .catch(() => undefined);
+        }
+      }, CANCEL_POLL_MS);
 
       const handler = this.handlers[node.type];
       if (!handler) throw new StudioError('validation', `No handler registered for node type ${node.type}`);
@@ -477,11 +536,20 @@ export class ExecutionRuntime {
         return;
       }
 
+      // "using_fallback" stays visible after success; transient details (waiting/retrying) are cleared.
+      const finalDetail = detail.value === 'using_fallback' ? 'using_fallback' : null;
       await prisma.nodeExecution.update({
         where: { id: row.id },
-        data: { status: 'SUCCESS', output: json(scrub(result.output)), completedAt: new Date(), durationMs, progress: 1 },
+        data: {
+          status: 'SUCCESS',
+          output: json(scrub(result.output)),
+          completedAt: new Date(),
+          durationMs,
+          progress: 1,
+          statusDetail: finalDetail,
+        },
       });
-      await this.publishNode(execution, nodeId, node.type, 'SUCCESS', null, durationMs);
+      await this.publishNode(execution, nodeId, node.type, 'SUCCESS', null, durationMs, { detail: finalDetail });
       await this.log(executionId, nodeId, 'info', `${nodeDef.displayName} succeeded in ${(durationMs / 1000).toFixed(1)}s`);
       const current = await prisma.execution.findUnique({ where: { id: executionId }, select: { status: true } });
       if (current?.status === 'WAITING_FOR_PROVIDER') {
@@ -502,14 +570,50 @@ export class ExecutionRuntime {
         await this.finalize(executionId, 'CANCELLED', { errorMessage: 'Cancelled by user' });
         return;
       }
-      const decision = decideRetry(err, attempt, nodeDef.retry);
-      if (decision.retry) {
+      const retryPolicy = retryPolicyFor(nodeDef, node.data.config);
+      const decision = decideRetry(err, attempt, retryPolicy);
+      // Never schedule a retry the execution's time limit would cut off: fail now with a clear reason.
+      const limitMs = def.settings.executionTimeoutMinutes * 60_000;
+      const startedAt = (execution.startedAt ?? execution.createdAt).getTime();
+      const pastLimit = decision.retry && Date.now() + decision.delayMs + 60_000 > startedAt + limitMs;
+      if (pastLimit) {
+        await this.log(
+          executionId,
+          nodeId,
+          'warn',
+          `Not retrying: the next attempt (in ${formatDelay(decision.delayMs)}) would pass the ${def.settings.executionTimeoutMinutes} minute execution limit`,
+        );
+      }
+      if (decision.retry && !pastLimit) {
+        // Provider busy / rate limited: the execution waits for the provider. Other transient errors: plain retry.
+        const waiting = err.kind === 'rate_limit';
+        const nodeDetail: NodeStatusDetail = waiting ? 'waiting_for_provider' : 'retrying';
+        const retryAt = new Date(Date.now() + decision.delayMs);
+        // The delay is persisted, so a restart (or the recovery sweep) resumes at retryAt instead of retrying at once.
         await prisma.nodeExecution.update({
           where: { id: row.id },
-          data: { status: 'PENDING', errorMessage: message, errorKind: err.kind, durationMs },
+          data: { status: 'PENDING', errorMessage: message, errorKind: err.kind, durationMs, retryAt, statusDetail: nodeDetail },
         });
-        await this.log(executionId, nodeId, 'warn', `${message} — ${decision.reason} in ${Math.round(decision.delayMs / 1000)}s`);
-        await this.publishNode(execution, nodeId, node.type, 'PENDING', message, durationMs);
+        await this.log(
+          executionId,
+          nodeId,
+          'warn',
+          `${message} — ${waiting ? 'waiting for the provider; ' : ''}${decision.reason} in ${formatDelay(decision.delayMs)} (attempt ${attempt + 1} of ${retryPolicy.maxAttempts}; earlier results of this run are kept)`,
+        );
+        await this.publishNode(execution, nodeId, node.type, 'PENDING', message, durationMs, {
+          detail: nodeDetail,
+          retryAt: retryAt.toISOString(),
+        });
+        if (waiting) {
+          const w = await prisma.execution.updateMany({
+            where: { id: executionId, status: 'RUNNING' },
+            data: { status: 'WAITING_FOR_PROVIDER' },
+          });
+          if (w.count) {
+            const u = await prisma.execution.findUnique({ where: { id: executionId } });
+            if (u) await this.publishStatus(u);
+          }
+        }
         await this.app.dispatcher.enqueue(
           nodeDef.queue,
           { kind: 'node', executionId, nodeId, attempt: attempt + 1 },
@@ -519,7 +623,15 @@ export class ExecutionRuntime {
       }
       await prisma.nodeExecution.update({
         where: { id: row.id },
-        data: { status: 'FAILED', errorMessage: message, errorKind: err.kind, completedAt: new Date(), durationMs },
+        data: {
+          status: 'FAILED',
+          errorMessage: message,
+          errorKind: err.kind,
+          completedAt: new Date(),
+          durationMs,
+          retryAt: null,
+          statusDetail: null,
+        },
       });
       await this.log(executionId, nodeId, 'error', `${nodeDef.displayName} failed: ${message}`, { kind: err.kind, attempt });
       await this.publishNode(execution, nodeId, node.type, 'FAILED', message, durationMs);
@@ -527,6 +639,7 @@ export class ExecutionRuntime {
     } finally {
       if (timeout) clearTimeout(timeout);
       if (cancelPoll) clearInterval(cancelPoll);
+      this.running.delete(runKey);
       await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
@@ -549,10 +662,12 @@ export class ExecutionRuntime {
     budget: NodeContext['budget'];
     signal: AbortSignal;
     workDir: string;
+    detail: { value: NodeStatusDetail | null };
   }): NodeContext {
     const app = this.app;
     const writeLog = this.log.bind(this);
     const publishStatus = this.publishStatus.bind(this);
+    const publishNode = this.publishNode.bind(this);
     let lastProgress = 0;
     return {
       app,
@@ -595,6 +710,28 @@ export class ExecutionRuntime {
           data: { status: waiting ? 'WAITING_FOR_PROVIDER' : 'RUNNING' },
         });
         await publishStatus(updated);
+      },
+      async setStatusDetail(next) {
+        // "using_fallback" is sticky for this attempt: a later wait does not hide that substitute media is in use.
+        const shown = p.detail.value === 'using_fallback' ? 'using_fallback' : next;
+        if (shown !== p.detail.value) {
+          p.detail.value = shown;
+          await app.prisma.nodeExecution
+            .updateMany({ where: { id: p.nodeExecution.id, status: 'RUNNING' }, data: { statusDetail: shown } })
+            .catch(() => undefined);
+          await publishNode(p.execution, p.nodeId, p.nodeType, 'RUNNING', null, null, { detail: shown });
+        }
+        // The execution status follows the wait (WAITING_FOR_PROVIDER while backing off, RUNNING otherwise).
+        const waiting = next === 'waiting_for_provider';
+        const from = waiting ? 'RUNNING' : 'WAITING_FOR_PROVIDER';
+        const changed = await app.prisma.execution.updateMany({
+          where: { id: p.execution.id, status: from },
+          data: { status: waiting ? 'WAITING_FOR_PROVIDER' : 'RUNNING' },
+        });
+        if (changed.count) {
+          const u = await app.prisma.execution.findUnique({ where: { id: p.execution.id } });
+          if (u) await publishStatus(u);
+        }
       },
       async credential<T>(providers: string[], required: boolean) {
         if (!p.credentialId) {
@@ -641,29 +778,44 @@ export class ExecutionRuntime {
     const now = new Date();
     const exec = await prisma.execution.findUnique({ where: { id: executionId } });
     if (!exec || TERMINAL.has(exec.status)) return;
-    const res = await prisma.execution.updateMany({
-      where: { id: executionId, status: { notIn: [...TERMINAL] } },
-      data: {
-        status,
-        completedAt: now,
-        duration: exec.startedAt ? now.getTime() - exec.startedAt.getTime() : null,
-        errorMessage: opts.errorMessage ? redactString(opts.errorMessage).slice(0, 2000) : null,
-        failedNodeId: opts.failedNodeId ?? null,
-      },
+    // One transaction: nobody (UI, scheduler overlap check) can observe a terminal execution whose
+    // nodes are still RUNNING or whose workflow lock is still held.
+    const changed = await prisma.$transaction(async (tx) => {
+      const res = await tx.execution.updateMany({
+        where: { id: executionId, status: { notIn: [...TERMINAL] } },
+        data: {
+          status,
+          completedAt: now,
+          duration: exec.startedAt ? now.getTime() - exec.startedAt.getTime() : null,
+          errorMessage: opts.errorMessage ? redactString(opts.errorMessage).slice(0, 2000) : null,
+          failedNodeId: opts.failedNodeId ?? null,
+        },
+      });
+      if (res.count === 0) return false;
+      if (status !== 'SUCCESS') {
+        await tx.nodeExecution.updateMany({
+          where: { executionId, status: { in: ['PENDING', 'RUNNING', 'WAITING'] } },
+          data: { status: 'CANCELLED', completedAt: now, retryAt: null },
+        });
+        await tx.generatedVideo.updateMany({ where: { executionId, status: 'GENERATING' }, data: { status: 'FAILED' } });
+        // An upload interrupted while sending bytes may or may not have reached YouTube. Keep the (encrypted)
+        // resumable session so the next attempt asks YouTube first and never blindly uploads a second copy.
+        await tx.youTubeUpload.updateMany({
+          where: { executionId, uploadStatus: 'UPLOADING' },
+          data: {
+            uploadStatus: 'UNCERTAIN',
+            errorMessage: `Upload interrupted (execution ${status.toLowerCase()}). A retry checks the saved YouTube session before sending anything.`,
+          },
+        });
+        await tx.approvalRequest.updateMany({
+          where: { executionId, status: 'PENDING' },
+          data: { status: 'REJECTED', decidedAt: now, comment: 'Execution ended' },
+        });
+      }
+      await tx.executionLock.deleteMany({ where: { workflowId: exec.workflowId, executionId } });
+      return true;
     });
-    if (res.count === 0) return;
-    if (status !== 'SUCCESS') {
-      await prisma.nodeExecution.updateMany({
-        where: { executionId, status: { in: ['PENDING', 'RUNNING', 'WAITING'] } },
-        data: { status: 'CANCELLED', completedAt: now },
-      });
-      await prisma.generatedVideo.updateMany({ where: { executionId, status: 'GENERATING' }, data: { status: 'FAILED' } });
-      await prisma.approvalRequest.updateMany({
-        where: { executionId, status: 'PENDING' },
-        data: { status: 'REJECTED', decidedAt: now, comment: 'Execution ended' },
-      });
-    }
-    await prisma.executionLock.deleteMany({ where: { workflowId: exec.workflowId, executionId } });
+    if (!changed) return;
     const finalExec = await prisma.execution.findUniqueOrThrow({ where: { id: executionId } });
     await this.log(
       executionId,
@@ -689,18 +841,51 @@ export class ExecutionRuntime {
     const exec = await prisma.execution.findUnique({ where: { id: executionId } });
     if (!exec) throw new StudioError('not_found', 'Execution not found');
     if (TERMINAL.has(exec.status)) throw new StudioError('conflict', `Execution is already ${exec.status.toLowerCase()}`);
-    await prisma.execution.update({ where: { id: executionId }, data: { cancelRequested: true } });
-    await this.log(
-      executionId,
-      null,
-      'warn',
-      'Cancellation requested. External operations already submitted (e.g. video generation, partially uploaded files) cannot be recalled.',
-    );
-    const running = await prisma.nodeExecution.count({ where: { executionId, status: 'RUNNING' } });
-    if (exec.status === 'QUEUED' || exec.status === 'WAITING_FOR_APPROVAL' || running === 0) {
+    if (!exec.cancelRequested) {
+      await prisma.execution.update({ where: { id: executionId }, data: { cancelRequested: true } });
+      await this.log(
+        executionId,
+        null,
+        'warn',
+        'Cancellation requested. External operations already submitted (e.g. video generation, partially uploaded files) cannot be recalled.',
+      );
+    }
+    // Nodes running in this process are aborted now (their in-flight HTTP requests and subprocesses
+    // get the abort signal); nodes in other live workers see the flag within a few seconds.
+    for (const [key, controller] of this.running) {
+      if (key.startsWith(`${executionId}:`)) controller.abort(new StudioError('cancelled', 'Cancelled by user'));
+    }
+    const running = await prisma.nodeExecution.findMany({ where: { executionId, status: 'RUNNING' } });
+    // With the inline driver every live node runs in this process, so a RUNNING node we do not own is
+    // orphaned as soon as its last heartbeat is older than two heartbeat intervals.
+    const staleMs = this.app.dispatcher instanceof InlineDispatcher ? 2 * NODE_HEARTBEAT_MS : STALE_NODE_MS;
+    const orphaned = running.filter((n) => this.isOrphaned(executionId, n, staleMs));
+    if (orphaned.length) await this.cancelOrphanedNodes(executionId, orphaned);
+    if (exec.status === 'QUEUED' || exec.status === 'WAITING_FOR_APPROVAL' || running.length === orphaned.length) {
       await this.finalize(executionId, 'CANCELLED', { errorMessage: 'Cancelled by user' });
     }
     return prisma.execution.findUniqueOrThrow({ where: { id: executionId } });
+  }
+
+  /** Close RUNNING nodes whose worker is gone; nothing is executing them any more. */
+  private async cancelOrphanedNodes(executionId: string, nodes: NodeExecution[]): Promise<void> {
+    const now = new Date();
+    for (const n of nodes) {
+      const done = await this.app.prisma.nodeExecution.updateMany({
+        where: { id: n.id, status: 'RUNNING', attempt: n.attempt },
+        data: {
+          status: 'CANCELLED',
+          completedAt: now,
+          errorMessage: 'Cancelled by user (its worker had stopped responding)',
+          durationMs: n.startedAt ? now.getTime() - n.startedAt.getTime() : null,
+        },
+      });
+      if (done.count) {
+        await this.log(executionId, n.nodeId, 'warn', 'Node was not running in any live worker — marked cancelled');
+        const exec = await this.app.prisma.execution.findUnique({ where: { id: executionId } });
+        if (exec) await this.publishNode(exec, n.nodeId, n.nodeType, 'CANCELLED', 'Cancelled by user');
+      }
+    }
   }
 
   /**
@@ -811,12 +996,16 @@ export class ExecutionRuntime {
 
   /**
    * Recovery sweep (worker startup + periodic): re-dispatch work that was lost
-   * when a process died, and time out executions that exceeded their limit.
+   * when a process died, finish cancellations whose worker is gone, and time
+   * out executions that exceeded their limit. A RUNNING node counts as lost
+   * once its heartbeat is older than STALE_NODE_MS; it is retried (bounded by
+   * the node's retry policy) or, if cancellation was requested, closed.
    */
-  async recover(): Promise<{ requeued: number; timedOut: number }> {
+  async recover(): Promise<{ requeued: number; timedOut: number; cancelled: number }> {
     const { prisma } = this.app;
     let requeued = 0;
     let timedOut = 0;
+    let cancelled = 0;
     const staleQueued = await prisma.execution.findMany({
       where: { status: 'QUEUED', createdAt: { lt: new Date(Date.now() - 2 * 60_000) } },
       select: { id: true },
@@ -828,11 +1017,23 @@ export class ExecutionRuntime {
     }
     const active = await prisma.execution.findMany({
       where: { status: { in: ['RUNNING', 'WAITING_FOR_PROVIDER'] } },
-      include: { nodes: true, workflowVersion: { select: { settings: true } } },
+      include: { nodes: true, workflowVersion: { select: { settings: true, nodes: true } } },
       take: 200,
     });
     for (const e of active) {
       const settings = workflowSettingsSchema.parse(e.workflowVersion.settings ?? {});
+      const versionNodes = (e.workflowVersion.nodes as { id: string; data?: { config?: unknown } }[] | null) ?? [];
+      const configs = new Map(versionNodes.map((vn) => [vn.id, vn.data?.config]));
+      if (e.cancelRequested) {
+        // A cancel whose worker is gone: close orphaned nodes, then finish as CANCELLED (releases the lock).
+        const orphaned = e.nodes.filter((n) => this.isOrphaned(e.id, n));
+        if (orphaned.length) await this.cancelOrphanedNodes(e.id, orphaned);
+        if (orphaned.length === e.nodes.filter((n) => n.status === 'RUNNING').length) {
+          await this.finalize(e.id, 'CANCELLED', { errorMessage: 'Cancelled by user' });
+          cancelled++;
+        }
+        continue;
+      }
       if (e.startedAt && Date.now() - e.startedAt.getTime() > settings.executionTimeoutMinutes * 60_000) {
         await this.finalize(e.id, 'FAILED', { errorMessage: `Execution exceeded its ${settings.executionTimeoutMinutes} minute limit` });
         timedOut++;
@@ -841,16 +1042,48 @@ export class ExecutionRuntime {
       for (const n of e.nodes) {
         const def = getNodeDefinition(n.nodeType);
         if (!def) continue;
+        // The node's configured retry policy (e.g. Gemini's waiting time) also applies after a restart.
+        const policy = retryPolicyFor(def, configs.get(n.nodeId));
         const idleMs = Date.now() - n.updatedAt.getTime();
-        if (n.status === 'RUNNING' && idleMs > def.timeoutMs + 60_000) {
-          // The worker running this node died: treat as a timed-out attempt.
-          await prisma.nodeExecution.update({
-            where: { id: n.id },
+        if (this.isOrphaned(e.id, n)) {
+          // The worker running this node died (crash, restart, lost database connection): its heartbeat stopped.
+          if (n.attempt >= policy.maxAttempts) {
+            const message = `Worker stopped responding during attempt ${n.attempt} of ${policy.maxAttempts}`;
+            const closed = await prisma.nodeExecution.updateMany({
+              where: { id: n.id, status: 'RUNNING', attempt: n.attempt },
+              data: { status: 'FAILED', errorMessage: message, errorKind: 'timeout', completedAt: new Date() },
+            });
+            if (closed.count) {
+              await this.log(e.id, n.nodeId, 'error', `${def.displayName} failed: ${message}`);
+              await this.finalize(e.id, 'FAILED', { errorMessage: `${def.displayName}: ${message}`, failedNodeId: n.nodeId });
+              timedOut++;
+            }
+            break;
+          }
+          const reset = await prisma.nodeExecution.updateMany({
+            where: { id: n.id, status: 'RUNNING', attempt: n.attempt },
             data: { status: 'PENDING', errorMessage: 'Worker stopped responding', errorKind: 'timeout' },
           });
-          await this.app.dispatcher.enqueue(def.queue, { kind: 'node', executionId: e.id, nodeId: n.nodeId, attempt: n.attempt + 1 });
+          if (reset.count === 0) continue;
+          await this.log(
+            e.id,
+            n.nodeId,
+            'warn',
+            `Worker stopped responding — resuming (attempt ${n.attempt + 1} of ${policy.maxAttempts})` +
+              (n.nodeType === 'publish.youtube' ? '. The saved YouTube session is checked first, so nothing is uploaded twice.' : ''),
+          );
+          await this.app.dispatcher.enqueue(
+            def.queue,
+            { kind: 'node', executionId: e.id, nodeId: n.nodeId, attempt: n.attempt + 1 },
+            { jobId: `node-${e.id}-${n.nodeId}-${n.attempt + 1}-r${Date.now()}` },
+          );
           requeued++;
-        } else if (n.status === 'PENDING' && idleMs > 2 * 60_000) {
+        } else if (
+          n.status === 'PENDING' &&
+          // A delayed retry (provider busy, backoff) is due only at retryAt; a little grace lets the
+          // in-process timer fire first. Without retryAt, a PENDING node idle for 2 min was lost.
+          (n.retryAt ? Date.now() > n.retryAt.getTime() + RETRY_GRACE_MS : idleMs > 2 * 60_000)
+        ) {
           await this.app.dispatcher.enqueue(
             def.queue,
             { kind: 'node', executionId: e.id, nodeId: n.nodeId, attempt: n.attempt + 1 },
@@ -861,7 +1094,7 @@ export class ExecutionRuntime {
       }
       if (!e.nodes.some((n) => n.status === 'RUNNING' || n.status === 'PENDING')) await this.advance(e.id);
     }
-    return { requeued, timedOut };
+    return { requeued, timedOut, cancelled };
   }
 
   // -------------------------------------------------------------------------
@@ -921,6 +1154,7 @@ export class ExecutionRuntime {
     status: NodeStatus,
     errorMessage: string | null = null,
     durationMs: number | null = null,
+    extra: { detail?: NodeStatusDetail | null; retryAt?: string | null } = {},
   ): Promise<void> {
     await this.app.events.publish({
       type: 'node.status',
@@ -931,6 +1165,8 @@ export class ExecutionRuntime {
       status,
       errorMessage,
       durationMs,
+      detail: extra.detail ?? null,
+      retryAt: extra.retryAt ?? null,
       at: new Date().toISOString(),
     });
   }
@@ -939,6 +1175,11 @@ export class ExecutionRuntime {
   async planFor(executionId: string): Promise<ExecutionPlan | null> {
     return (await this.loadState(executionId))?.plan ?? null;
   }
+}
+
+function formatDelay(ms: number): string {
+  if (ms < 90_000) return `${Math.max(1, Math.round(ms / 1000))}s`;
+  return `${Math.round(ms / 60_000)} min`;
 }
 
 /** Keep persisted node inputs small: large arrays are summarised. */

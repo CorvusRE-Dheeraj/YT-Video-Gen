@@ -8,6 +8,9 @@ import { InlineDispatcher } from './queues/dispatcher.js';
 import { createProcessor } from './queues/processor.js';
 import { startDbPollingScheduler, syncAllSchedules } from './scheduler/scheduler.js';
 
+/** How often the recovery sweep runs (inline driver and BullMQ workers). */
+export const RECOVERY_INTERVAL_MS = 60_000;
+
 export function createRuntime(app: AppContext): ExecutionRuntime {
   assertHandlersComplete();
   return new ExecutionRuntime(app, NODE_HANDLERS);
@@ -42,11 +45,14 @@ export async function startInlineWorker(app: AppContext, runtime: ExecutionRunti
   app.dispatcher.setHandler((queue, payload) => processor(queue, payload));
   await syncAllSchedules(app);
   const stopScheduler = startDbPollingScheduler(app, runtime);
-  const recoveryTimer = setInterval(
-    () => void runtime.recover().catch((err: unknown) => logger.error({ err }, 'recovery failed')),
-    5 * 60_000,
-  );
-  void runtime.recover().then((r) => (r.requeued || r.timedOut) && logger.info(r, 'recovered interrupted executions'));
+  // Every minute: nodes whose worker died (heartbeat older than STALE_NODE_MS) are resumed or, if cancelled, closed.
+  const sweep = () =>
+    runtime
+      .recover()
+      .then((r) => (r.requeued || r.timedOut || r.cancelled) && logger.info(r, 'recovered interrupted executions'))
+      .catch((err: unknown) => logger.error({ err }, 'recovery failed'));
+  const recoveryTimer = setInterval(() => void sweep(), RECOVERY_INTERVAL_MS);
+  void sweep();
   void cleanupWorkDir(app);
   logger.warn('QUEUE_DRIVER=inline: jobs run inside the API process (development only)');
   return async () => {

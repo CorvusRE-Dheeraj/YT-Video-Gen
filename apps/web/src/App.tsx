@@ -22,6 +22,9 @@ const Analytics = lazy(() => import('./pages/Analytics'));
 const Settings = lazy(() => import('./pages/Settings'));
 const Help = lazy(() => import('./pages/Help'));
 const NotFound = lazy(() => import('./pages/NotFound'));
+const CreateVideo = lazy(() => import('./pages/CreateVideo'));
+const Automation = lazy(() => import('./pages/Automation'));
+const MediaLibrary = lazy(() => import('./pages/MediaLibrary'));
 
 function RequireAuth({ children }: { children: ReactNode }) {
   const { data: me, isLoading } = useMe();
@@ -45,6 +48,9 @@ export function App() {
             }
           >
             <Route index element={<Overview />} />
+            <Route path="create" element={<CreateVideo />} />
+            <Route path="automation" element={<Automation />} />
+            <Route path="media-library" element={<MediaLibrary />} />
             <Route path="workflows" element={<Workflows />} />
             <Route path="workflows/:id" element={<Builder />} />
             <Route path="builder" element={<BuilderIndex />} />

@@ -16,7 +16,7 @@ export interface StockAsset {
   height: number;
   durationSeconds?: number;
   attribution: string;
-  license: 'Pexels License';
+  license: string;
 }
 
 type Orientation = 'landscape' | 'portrait' | 'square';

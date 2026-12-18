@@ -1,4 +1,4 @@
-import type { ExecutionStatus, LogLevel, NodeStatus } from './enums.js';
+import type { ExecutionStatus, LogLevel, NodeStatus, NodeStatusDetail } from './enums.js';
 
 /** Events streamed to the browser over Server-Sent Events. */
 export type ExecutionEvent =
@@ -19,6 +19,10 @@ export type ExecutionEvent =
       status: NodeStatus;
       errorMessage?: string | null;
       durationMs?: number | null;
+      /** Finer status ("retrying", "waiting_for_provider", "using_fallback"). */
+      detail?: NodeStatusDetail | null;
+      /** ISO time of the next attempt when the node waits for a delayed retry. */
+      retryAt?: string | null;
       at: string;
     }
   | {

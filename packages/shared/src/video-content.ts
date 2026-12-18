@@ -15,6 +15,12 @@ export const sceneSchema = z.object({
   visualPrompt: z.string().min(1).max(1500),
   subtitleText: z.string().min(1).max(1500),
   transition: z.enum(TRANSITIONS).catch('cut'),
+  /**
+   * Optional short stock-footage search terms written by the model (e.g. ["ocean waves", "beach"]).
+   * Used by stock providers (Wikimedia Commons) before falling back to words from `visualPrompt`.
+   * Lenient: malformed values are dropped rather than failing the whole script.
+   */
+  searchKeywords: z.array(z.string().trim().min(1).max(60)).max(8).optional().catch(undefined),
 });
 export type Scene = z.infer<typeof sceneSchema>;
 
@@ -84,6 +90,12 @@ export const videoContentJsonSchema = {
           visualPrompt: { type: 'string', description: 'Prompt describing visuals for this scene' },
           subtitleText: { type: 'string' },
           transition: { type: 'string', enum: [...TRANSITIONS] },
+          searchKeywords: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              '2-3 plain search phrases of 1-3 common nouns each for this scene, most visual first (e.g. "ocean waves", "beach"); no adjectives like cinematic, 4K or footage',
+          },
         },
         required: ['sceneId', 'durationSeconds', 'narration', 'visualPrompt', 'subtitleText', 'transition'],
       },

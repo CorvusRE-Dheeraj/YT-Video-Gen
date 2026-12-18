@@ -22,7 +22,7 @@ const FAQ: [string, string][] = [
   ],
   [
     'How do I go live?',
-    '1) Add a Gemini API key under Credentials. 2) Optionally add Google Cloud TTS and Pexels keys. 3) Configure the Google OAuth client in .env and connect a YouTube channel under Integrations. 4) Enter verified pricing and budgets in Settings. 5) Select the credentials on the nodes, validate and switch Settings → Mode to real.',
+    '1) Add a Gemini API key under Credentials. 2) Optionally add Google Cloud TTS and Pexels or Pixabay keys. 3) Configure the Google OAuth client in .env and connect a YouTube channel under Integrations. 4) Enter verified pricing and budgets in Settings. 5) Select the credentials on the nodes, validate and switch Settings → Mode to real.',
   ],
   [
     'Why is my upload private?',

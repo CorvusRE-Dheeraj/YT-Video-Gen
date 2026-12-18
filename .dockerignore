@@ -16,3 +16,10 @@ docs
 .claude
 .vscode
 .idea
+# credentials must never enter an image build context
+*.pem
+*.key
+*.p12
+client_secret*.json
+service-account*.json
+credentials*.json

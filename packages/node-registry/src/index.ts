@@ -4,6 +4,7 @@ import type { NodeCategory, NodeDefinition } from './types.js';
 
 export * from './types.js';
 export * from './definitions.js';
+export * from './studio.js';
 
 /** All node types known to the platform. Add new integrations here (and a backend handler). */
 export const NODE_DEFINITIONS: NodeDefinition[] = [
@@ -59,6 +60,16 @@ export function parseNodeConfig(
   const result = def.configSchema.safeParse(config ?? {});
   if (result.success) return { success: true, data: result.data as Record<string, unknown> };
   return { success: false, issues: result.error.issues };
+}
+
+/**
+ * The retry policy that applies to one configured node: the definition's `retryFromConfig` when it has one
+ * (and the config parses), otherwise its static `retry`. Used by the runtime and by recovery after a restart.
+ */
+export function retryPolicyFor(def: NodeDefinition, config: unknown): NodeDefinition['retry'] {
+  if (!def.retryFromConfig) return def.retry;
+  const parsed = def.configSchema.safeParse(config ?? {});
+  return parsed.success ? def.retryFromConfig(parsed.data as Record<string, unknown>) : def.retry;
 }
 
 /** Default config for a node type (every field filled with its schema default). */

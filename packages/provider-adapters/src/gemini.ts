@@ -1,6 +1,83 @@
 import { GoogleGenAI } from '@google/genai';
-import { StudioError, type VideoContent, parseVideoContent, videoContentJsonSchema } from '@studio/shared';
-import { fromSdkError } from './http.js';
+import { StudioError, type VideoContent, parseVideoContent, redactString, toStudioError, videoContentJsonSchema } from '@studio/shared';
+
+/** A Gemini model the API key can call with generateContent (from models.list). */
+export interface GeminiModelInfo {
+  /** Model id without the "models/" prefix, e.g. "gemini-3.8-flash". */
+  id: string;
+  displayName: string;
+  inputTokenLimit: number | null;
+  outputTokenLimit: number | null;
+}
+
+/** Parse a google.rpc.RetryInfo duration such as "35s" or "1.5s" into milliseconds. */
+export function parseGeminiRetryDelay(value: unknown): number | undefined {
+  if (typeof value !== 'string') return undefined;
+  const m = /^(\d+(?:\.\d+)?)s$/.exec(value.trim());
+  return m ? Math.round(Number(m[1]) * 1000) : undefined;
+}
+
+interface GeminiErrorBody {
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+    details?: { '@type'?: string; retryDelay?: string; violations?: { quotaId?: string; quotaMetric?: string }[] }[];
+  };
+}
+
+/**
+ * Map an @google/genai error to a StudioError with a readable message (the SDK puts the whole JSON
+ * error body into `message`). Verified against @google/genai 3.7.0 (ApiError {status, message}) and the
+ * Gemini troubleshooting/rate-limit docs on 2026-12-16:
+ * - 503 UNAVAILABLE ("high demand"), 500 INTERNAL, 502 → `provider` (transient), code GEMINI_UNAVAILABLE etc.
+ * - 504 DEADLINE_EXCEEDED / 408 → `timeout`; network failures → `network`.
+ * - 429 RESOURCE_EXHAUSTED → `rate_limit`, except a per-day quota (QuotaFailure quotaId "...PerDay...") → `quota`.
+ *   RetryInfo.retryDelay becomes retryAfterMs (the API's Retry-After).
+ * - 404 → `not_found` (model not available to this key), 401/403 → auth/permission, 400 API key invalid → auth.
+ */
+export function classifyGeminiError(err: unknown, model: string): StudioError {
+  if (err instanceof StudioError) return err;
+  const status = (err as { status?: unknown })?.status;
+  const raw = err instanceof Error ? err.message : String(err);
+  if (typeof status !== 'number') {
+    const e = toStudioError(err);
+    const kind = e.kind === 'internal' && /fetch failed|network|socket|ECONN/i.test(raw) ? 'network' : e.kind;
+    return new StudioError(kind, `Gemini (${model}): ${redactString(e.message)}`, {
+      cause: err,
+      code: kind === 'network' ? 'GEMINI_NETWORK' : e.code,
+    });
+  }
+  let body: GeminiErrorBody | undefined;
+  try {
+    body = JSON.parse(raw) as GeminiErrorBody;
+  } catch {
+    body = undefined;
+  }
+  const apiStatus = body?.error?.status ?? '';
+  const apiMessage = body?.error?.message ?? raw;
+  const details = body?.error?.details ?? [];
+  const retryAfterMs = details.map((d) => parseGeminiRetryDelay(d.retryDelay)).find((v) => v !== undefined);
+  const quotaIds = details.flatMap((d) => d.violations ?? []).map((v) => `${v.quotaId ?? ''} ${v.quotaMetric ?? ''}`);
+  const message = `Gemini (${model}): HTTP ${status}${apiStatus ? ` ${apiStatus}` : ''} — ${redactString(apiMessage).slice(0, 400)}`;
+  const base = { httpStatus: status, cause: err, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+  if (status === 429) {
+    const daily = quotaIds.some((q) => /PerDay/i.test(q)) || /per day|daily/i.test(apiMessage);
+    return daily
+      ? new StudioError('quota', message, { ...base, code: 'GEMINI_DAILY_QUOTA' })
+      : new StudioError('rate_limit', message, { ...base, code: 'GEMINI_RATE_LIMITED' });
+  }
+  if (status === 503) return new StudioError('provider', message, { ...base, code: 'GEMINI_UNAVAILABLE' });
+  if (status === 500 || status === 502) return new StudioError('provider', message, { ...base, code: 'GEMINI_SERVER_ERROR' });
+  if (status === 504 || status === 408) return new StudioError('timeout', message, { ...base, code: 'GEMINI_TIMEOUT' });
+  if (status === 404) return new StudioError('not_found', message, { ...base, code: 'GEMINI_MODEL_NOT_FOUND' });
+  if (status === 401) return new StudioError('auth', message, { ...base, code: 'GEMINI_AUTH' });
+  if (status === 403) return new StudioError('permission', message, { ...base, code: 'GEMINI_PERMISSION' });
+  if (status === 400 && /api key not valid|API_KEY_INVALID/i.test(raw))
+    return new StudioError('auth', message, { ...base, code: 'GEMINI_AUTH' });
+  if (status >= 500) return new StudioError('provider', message, { ...base, code: 'GEMINI_SERVER_ERROR' });
+  return new StudioError('validation', message, { ...base, code: 'GEMINI_BAD_REQUEST' });
+}
 
 export interface ContentRequest {
   model: string;
@@ -64,7 +141,8 @@ export class GeminiContentProvider implements ContentProvider {
         },
       });
     } catch (err) {
-      throw fromSdkError(err, 'Gemini');
+      if (req.signal?.aborted) throw new StudioError('cancelled', 'Gemini: request cancelled', { cause: err });
+      throw classifyGeminiError(err, req.model);
     }
     const usage = response.usageMetadata;
     const inputTokens = usage?.promptTokenCount ?? 0;
@@ -93,8 +171,34 @@ export class GeminiContentProvider implements ContentProvider {
       const m = await this.client.models.get({ model });
       return `Connected. Model ${m.displayName ?? m.name ?? model} is available.`;
     } catch (err) {
-      throw fromSdkError(err, 'Gemini');
+      throw classifyGeminiError(err, model);
     }
+  }
+
+  /**
+   * Models this API key can use for text generation (models.list, no tokens consumed). Verified against
+   * @google/genai 3.7.0 on 2026-12-16: `models.list({config})` returns an async-iterable Pager of Model with
+   * `name` ("models/…"), `displayName`, token limits and `supportedActions` (from supportedGenerationMethods).
+   */
+  async listModels(signal?: AbortSignal): Promise<GeminiModelInfo[]> {
+    const out: GeminiModelInfo[] = [];
+    try {
+      const pager = await this.client.models.list({ config: { pageSize: 100, ...(signal ? { abortSignal: signal } : {}) } });
+      for await (const m of pager) {
+        const id = (m.name ?? '').replace(/^models\//, '');
+        if (!id || !(m.supportedActions ?? []).includes('generateContent')) continue;
+        out.push({
+          id,
+          displayName: m.displayName ?? id,
+          inputTokenLimit: m.inputTokenLimit ?? null,
+          outputTokenLimit: m.outputTokenLimit ?? null,
+        });
+        if (out.length >= 500) break;
+      }
+    } catch (err) {
+      throw classifyGeminiError(err, 'models.list');
+    }
+    return out;
   }
 }
 

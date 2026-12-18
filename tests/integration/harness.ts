@@ -7,6 +7,10 @@ applyTestEnv();
 export interface Harness {
   server: Express;
   prisma: import('@prisma/client').PrismaClient;
+  /** The app context (for calling services directly in tests). */
+  app: import('../../apps/api/src/context').AppContext;
+  /** The execution runtime (for firing scheduled runs directly in tests). */
+  runtime: import('../../apps/api/src/engine/runtime').ExecutionRuntime;
   close: () => Promise<void>;
 }
 
@@ -24,6 +28,8 @@ export async function createHarness(): Promise<Harness> {
   return {
     server,
     prisma: ctx.prisma,
+    app: ctx,
+    runtime,
     close: async () => {
       await stop();
       await disconnectPrisma();

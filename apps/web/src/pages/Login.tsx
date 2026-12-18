@@ -61,7 +61,7 @@ export function LoginPage() {
       <div className="w-full max-w-sm">
         <div className="mb-8 flex flex-col items-center text-center">
           <img src="/favicon.svg" alt="" className="mb-4 h-12 w-12" />
-          <h1 className="text-xl font-semibold">AI Workflow Automation Studio</h1>
+          <h1 className="text-xl font-semibold">AI Video Studio</h1>
           <p className="mt-1 text-sm text-muted">
             {setup ? 'Create the administrator account to get started.' : 'Sign in to your workspace.'}
           </p>

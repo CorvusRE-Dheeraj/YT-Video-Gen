@@ -12,9 +12,9 @@ interface UiState {
 
 const readTheme = (): Theme => {
   try {
-    return localStorage.getItem('studio-theme') === 'light' ? 'light' : 'dark';
+    return localStorage.getItem('studio-theme') === 'dark' ? 'dark' : 'light';
   } catch {
-    return 'dark';
+    return 'light';
   }
 };
 

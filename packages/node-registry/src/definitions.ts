@@ -4,14 +4,79 @@ import type { NodeDefinition } from './types.js';
 const defaultRetry = { maxAttempts: 3, baseDelayMs: 2_000, maxDelayMs: 60_000 };
 const noRetry = { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 };
 
-/** Gemini text models listed in the official model docs (verified 2026-12-07). Editable via config. */
-export const GEMINI_MODEL_OPTIONS = [
-  { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (fast, low cost)' },
-  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
-  { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
-  { value: 'gemini-4-neon', label: 'Gemini 4 Neon' },
-  { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon (strongest reasoning)' },
+/**
+ * Gemini text models whose "Free Tier" column on the official pricing page reads "Free of charge" for
+ * standard input and output (verified 2026-12-16 at https://aistudio.google.com/docs/pricing, the target of
+ * ai.google.dev/gemini-api/docs/pricing). gemini-4-neon and gemini-4-carbon are "Not available" on the free
+ * tier and are therefore never used as automatic fallbacks. Re-verify before adding a model here.
+ * Note: a project with billing enabled is billed for every model; the free tier is per project.
+ */
+export const GEMINI_FREE_TIER_MODELS: readonly string[] = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
 ];
+
+export function isGeminiFreeTierModel(model: string): boolean {
+  return GEMINI_FREE_TIER_MODELS.includes(model);
+}
+
+/** Gemini text models listed in the official model docs (verified 2026-12-07; 3.6 Flash added 2026-12-16). Editable via config. */
+export const GEMINI_MODEL_OPTIONS = [
+  { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (fast · free tier)' },
+  { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (free tier)' },
+  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (free tier)' },
+  { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (free tier)' },
+  { value: 'gemini-4-neon', label: 'Gemini 4 Neon (paid only)' },
+  { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon (strongest reasoning · paid only)' },
+];
+
+/** First quick retry after this long; each further quick retry waits twice as long (30 s, 60 s, 120 s, 240 s …). */
+export const GEMINI_BACKOFF_BASE_MS = 30_000;
+
+export interface GeminiRetrySettings {
+  /** Quick retries with exponential backoff before the long waits start. */
+  maxRetries: number;
+  /** Total time the node may spend waiting for Gemini (backoff plus deferrals). */
+  maxWaitMinutes: number;
+  /** Length of each long wait once the quick retries are used up. */
+  deferMinutes: number;
+}
+
+/**
+ * The nominal waits of the Gemini node, in order: `delays[i]` is the wait after failed attempt i+1.
+ * Quick retries come first (30 s doubling, never longer than one deferral), then deferrals of
+ * `deferMinutes` while the total stays within `maxWaitMinutes`. Pure, so the runtime (attempt limit),
+ * the handler (next wait) and recovery after a restart all agree without storing extra state.
+ */
+export function geminiRetrySchedule(s: GeminiRetrySettings): { delays: number[]; quickRetries: number } {
+  const budget = Math.max(0, s.maxWaitMinutes) * 60_000;
+  const defer = Math.max(1, s.deferMinutes) * 60_000;
+  const delays: number[] = [];
+  let total = 0;
+  for (let i = 0; i < s.maxRetries; i++) {
+    const d = Math.min(GEMINI_BACKOFF_BASE_MS * 2 ** i, defer);
+    if (total + d > budget) return { delays, quickRetries: delays.length };
+    delays.push(d);
+    total += d;
+  }
+  const quickRetries = delays.length;
+  while (total + defer <= budget && delays.length < 500) {
+    delays.push(defer);
+    total += defer;
+  }
+  return { delays, quickRetries };
+}
+
+/** Runtime retry policy of a Gemini node: one attempt plus one per scheduled wait. */
+export function geminiRetryPolicy(s: GeminiRetrySettings): { maxAttempts: number; baseDelayMs: number; maxDelayMs: number } {
+  return {
+    maxAttempts: 1 + geminiRetrySchedule(s).delays.length,
+    baseDelayMs: GEMINI_BACKOFF_BASE_MS,
+    maxDelayMs: 8 * GEMINI_BACKOFF_BASE_MS,
+  };
+}
 
 const COMMON_TIMEZONES = [
   'UTC',
@@ -258,7 +323,25 @@ export const geminiConfig = z.object({
   temperature: z.number().min(0).max(2).default(0.8),
   maxOutputTokens: z.number().int().min(256).max(65_536).default(8192),
   timeoutSeconds: z.number().int().min(10).max(600).default(120),
-  maxRetries: z.number().int().min(0).max(5).default(2),
+  /**
+   * Tried in order when the primary model is overloaded, rate limited or unavailable. Only models with
+   * verified free-tier access are accepted, so a fallback never silently switches to a paid-only model.
+   */
+  fallbackModels: z
+    .array(z.string().min(1).max(80))
+    .max(4)
+    .default(['gemini-3.6-flash', 'gemini-3.5-flash-lite'])
+    .refine((list) => list.every(isGeminiFreeTierModel), {
+      message: `Fallback models must have verified free-tier access (${GEMINI_FREE_TIER_MODELS.join(', ')})`,
+    }),
+  /** Quick retries (30 s, 60 s, 120 s, 240 s …) before the long waits. */
+  maxRetries: z.number().int().min(0).max(8).default(4),
+  /** Wait between later attempts when every model is still unavailable. */
+  deferMinutes: z.number().int().min(5).max(120).default(15),
+  /** Give up (fail the run) after waiting this long in total. */
+  maxWaitMinutes: z.number().int().min(0).max(720).default(60),
+  /** Optional cap on successful Gemini requests per day (Pacific time, when Google resets daily quotas). */
+  maxRequestsPerDay: z.number().int().min(1).max(100_000).nullable().default(null),
 });
 
 export const gemini: NodeDefinition<typeof geminiConfig> = {
@@ -274,20 +357,65 @@ export const gemini: NodeDefinition<typeof geminiConfig> = {
   outputs: [{ id: 'main', label: 'Output' }],
   configSchema: geminiConfig,
   fields: [
-    { key: 'model', label: 'Model', type: 'select', options: GEMINI_MODEL_OPTIONS },
+    { key: 'model', label: 'Primary model', type: 'gemini-model', options: GEMINI_MODEL_OPTIONS },
+    {
+      key: 'fallbackModels',
+      label: 'Fallback models (free tier only)',
+      type: 'gemini-fallback-models',
+      help: 'Tried in this order when the primary model is overloaded (HTTP 503), rate limited or unavailable to your API key.',
+    },
     { key: 'systemInstruction', label: 'System instruction', type: 'textarea' },
     { key: 'temperature', label: 'Temperature', type: 'number', min: 0, max: 2, step: 0.1 },
     { key: 'maxOutputTokens', label: 'Output token limit', type: 'number', min: 256, max: 65536, group: 'advanced' },
-    { key: 'timeoutSeconds', label: 'Timeout (seconds)', type: 'number', min: 10, max: 600, group: 'advanced' },
-    { key: 'maxRetries', label: 'Retries on transient errors', type: 'number', min: 0, max: 5, group: 'advanced' },
+    { key: 'timeoutSeconds', label: 'Timeout per request (seconds)', type: 'number', min: 10, max: 600, group: 'advanced' },
+    {
+      key: 'maxRetries',
+      label: 'Quick retries when Gemini is busy',
+      type: 'number',
+      min: 0,
+      max: 8,
+      group: 'advanced',
+      help: 'Waits about 30 s, 60 s, 120 s, 240 s … between tries (longer if Google asks for it).',
+    },
+    {
+      key: 'deferMinutes',
+      label: 'Then wait between tries (minutes)',
+      type: 'number',
+      min: 5,
+      max: 120,
+      group: 'advanced',
+      help: 'Used after the quick retries while every model is still unavailable. The run keeps its place and resumes by itself.',
+    },
+    {
+      key: 'maxWaitMinutes',
+      label: 'Maximum waiting time (minutes)',
+      type: 'number',
+      min: 0,
+      max: 720,
+      group: 'advanced',
+      help: 'The run fails after waiting this long in total. Keep it below the workflow’s execution time limit.',
+    },
+    {
+      key: 'maxRequestsPerDay',
+      label: 'Daily Gemini request limit',
+      type: 'number',
+      min: 1,
+      group: 'advanced',
+      help: 'Optional. Counts successful Gemini requests since midnight Pacific time (when Google resets daily quotas). Empty = no limit.',
+    },
   ],
   credential: { providers: ['gemini'], requiredInRealMode: true, label: 'Gemini API key' },
   provides: ['content'],
   requires: ['prompt'],
   queue: 'ai',
-  timeoutMs: 10 * 60_000,
-  // Retries happen inside the node (configurable "maxRetries", transient errors only).
-  retry: noRetry,
+  // One attempt may try several models, each with its own request timeout (the handler stops early).
+  timeoutMs: 20 * 60_000,
+  // Every attempt tries the primary model, then the fallbacks once each. When all are unavailable the
+  // attempt ends and the runtime schedules the next one durably (retryAt in PostgreSQL): quick retries
+  // first, then long waits, until "Maximum waiting time". The handler sets the exact wait (Retry-After aware);
+  // the base/max delay below is only the floor (and the backoff if an attempt ends without a wait, e.g. a timeout).
+  retry: geminiRetryPolicy({ maxRetries: 4, deferMinutes: 15, maxWaitMinutes: 60 }),
+  retryFromConfig: (c) => geminiRetryPolicy(c as unknown as GeminiRetrySettings),
   billable: true,
 };
 
@@ -296,21 +424,49 @@ export const gemini: NodeDefinition<typeof geminiConfig> = {
 // ---------------------------------------------------------------------------
 
 export const videoGenerationConfig = z.object({
-  provider: z.enum(['demo', 'google_video', 'stock_video', 'stock_images']).default('demo'),
+  provider: z
+    .enum(['demo', 'local_library', 'google_video', 'stock_video', 'stock_images', 'pixabay_video', 'pixabay_images', 'wikimedia'])
+    .default('demo'),
   model: z.string().max(80).default('gemini-omni-1.2-flash'),
   resolution: z.enum(['720p', '1080p']).default('720p'),
   maxClipSeconds: z.number().int().min(3).max(15).default(10),
   pollIntervalSeconds: z.number().int().min(5).max(120).default(10),
   providerTimeoutMinutes: z.number().int().min(1).max(60).default(15),
   stockQuerySuffix: z.string().max(200).default(''),
+  /** Pixabay: use a photo for a scene when no suitable video is found. */
+  stockImageFallback: z.boolean().default(true),
+  pixabayVideoType: z.enum(['all', 'film', 'animation']).default('all'),
+  stockSafeSearch: z.boolean().default(true),
+  /** Pixabay asks for human-scale usage: cap the API requests one run may send (cached answers are free). */
+  maxStockRequests: z.number().int().min(1).max(90).default(40),
+  /** Local Stock Media Library: only use media of this category (empty = whole library). */
+  libraryCategory: z.string().trim().max(60).default(''),
+  /** Local Stock Media Library: allow photos (animated with a slow zoom) as well as videos. */
+  libraryAllowImages: z.boolean().default(true),
+  /** Local Stock Media Library: fail when a scene matches no tag instead of using the best available media. */
+  libraryRequireMatch: z.boolean().default(false),
+  /** Wikimedia Commons: when no relevant video clip is found, use a licensed photo animated with zoom/pan. */
+  wikimediaAllowImages: z.boolean().default(true),
+  /** Wikimedia Commons: cap on API requests per run (cached answers are free). */
+  wikimediaMaxRequests: z.number().int().min(1).max(60).default(30),
+  /**
+   * Wikimedia Commons: what fills scenes when Commons is busy/unreachable or finds nothing
+   * (after cached results and licensed clips from earlier runs): your Local Stock Media Library, or nothing.
+   */
+  wikimediaFallback: z.enum(['local_library', 'none']).default('local_library'),
+  /** Wikimedia Commons: when no usable media at all is available, wait this long before the next attempt. */
+  wikimediaRetryDelayMinutes: z.number().int().min(5).max(60).default(15),
 });
+
+const LIBRARY_ONLY = { key: 'provider', equals: ['local_library'] };
+const WIKIMEDIA_ONLY = { key: 'provider', equals: ['wikimedia'] };
 
 export const videoGeneration: NodeDefinition<typeof videoGenerationConfig> = {
   type: 'video.generate',
   version: 1,
   displayName: 'Video Generation',
   description:
-    'Creates one visual clip per scene using a provider: local demo renderer, Google video generation, or licensed stock media (Pexels).',
+    'Creates one visual clip per scene using a provider: local demo renderer, your own Local Stock Media Library, Google video generation, or licensed stock media (Pexels, Pixabay or Wikimedia Commons) found from each scene description.',
   category: 'video',
   icon: 'Clapperboard',
   isTrigger: false,
@@ -324,10 +480,90 @@ export const videoGeneration: NodeDefinition<typeof videoGenerationConfig> = {
       type: 'select',
       options: [
         { value: 'demo', label: 'Local demo renderer (no API calls)' },
+        { value: 'local_library', label: 'Local Stock Media Library (your licensed uploads, no API)' },
         { value: 'google_video', label: 'Google video generation (Gemini Omni)' },
         { value: 'stock_video', label: 'Licensed stock video (Pexels)' },
         { value: 'stock_images', label: 'Image-based video (Pexels photos)' },
+        { value: 'pixabay_video', label: 'Licensed stock video (Pixabay)' },
+        { value: 'pixabay_images', label: 'Image-based video (Pixabay photos)' },
+        { value: 'wikimedia', label: 'Wikimedia Commons (Free Stock Media)' },
       ],
+    },
+    {
+      key: 'wikimediaAllowImages',
+      label: 'Use a licensed photo with zoom/pan when no video matches',
+      type: 'boolean',
+      help: 'Video clips are always tried first. Only public domain, CC0 and CC BY files are used; credits are added to the YouTube description.',
+      showIf: WIKIMEDIA_ONLY,
+    },
+    {
+      key: 'wikimediaMaxRequests',
+      label: 'Max Wikimedia API requests per run',
+      type: 'number',
+      min: 1,
+      max: 60,
+      group: 'advanced',
+      help: 'Requests are sent one at a time and answers are cached for 24 hours (cached answers do not count).',
+      showIf: WIKIMEDIA_ONLY,
+    },
+    {
+      key: 'wikimediaFallback',
+      label: 'When Wikimedia Commons is busy or finds nothing',
+      type: 'select',
+      options: [
+        { value: 'local_library', label: 'Use my Local Stock Media Library for the missing scenes' },
+        { value: 'none', label: 'No other source (only cached and earlier Commons media)' },
+      ],
+      help: 'Cached Commons results and licensed Commons clips from earlier runs are always tried first. Credits are kept in the YouTube description.',
+      showIf: WIKIMEDIA_ONLY,
+    },
+    {
+      key: 'wikimediaRetryDelayMinutes',
+      label: 'Wait before retrying when no media is available (min)',
+      type: 'number',
+      min: 5,
+      max: 60,
+      group: 'advanced',
+      help: 'If Commons stays busy and no fallback media exists, the run waits (status "Waiting for provider") instead of searching again right away. Earlier steps such as the Gemini script are kept.',
+      showIf: WIKIMEDIA_ONLY,
+    },
+    {
+      key: 'libraryCategory',
+      label: 'Library category',
+      type: 'text',
+      placeholder: 'All categories',
+      help: 'Only use media with this category (Settings → Media library). Leave empty to search the whole library.',
+      showIf: LIBRARY_ONLY,
+    },
+    {
+      key: 'libraryAllowImages',
+      label: 'Also use photos (slow zoom)',
+      type: 'boolean',
+      showIf: LIBRARY_ONLY,
+    },
+    {
+      key: 'libraryRequireMatch',
+      label: 'Fail when a scene matches no tags',
+      type: 'boolean',
+      help: 'Off: scenes without a keyword match use the best available media. On: the run fails with a list of the missing topics.',
+      showIf: LIBRARY_ONLY,
+    },
+    {
+      key: 'stockImageFallback',
+      label: 'Use a Pixabay photo when no suitable video is found',
+      type: 'boolean',
+      showIf: { key: 'provider', equals: ['pixabay_video'] },
+    },
+    {
+      key: 'pixabayVideoType',
+      label: 'Pixabay video type',
+      type: 'select',
+      options: [
+        { value: 'all', label: 'All' },
+        { value: 'film', label: 'Film (real footage)' },
+        { value: 'animation', label: 'Animation' },
+      ],
+      showIf: { key: 'provider', equals: ['pixabay_video'] },
     },
     {
       key: 'model',
@@ -342,8 +578,9 @@ export const videoGeneration: NodeDefinition<typeof videoGenerationConfig> = {
       type: 'select',
       options: [
         { value: '720p', label: '720p' },
-        { value: '1080p', label: '1080p' },
+        { value: '1080p', label: '1080p (Full HD)' },
       ],
+      help: 'Google video output resolution. For Pixabay, Wikimedia Commons and the local library, the footage resolution to prefer (1080p = Full HD). Final videos are always rendered at 1080p (1920x1080, or 1080x1920 for 9:16).',
     },
     {
       key: 'maxClipSeconds',
@@ -352,35 +589,103 @@ export const videoGeneration: NodeDefinition<typeof videoGenerationConfig> = {
       min: 3,
       max: 15,
       help: 'Provider limit; longer scenes are split into multiple clips.',
+      showIf: { key: 'provider', equals: ['google_video'] },
     },
-    { key: 'pollIntervalSeconds', label: 'Poll interval (s)', type: 'number', group: 'advanced' },
-    { key: 'providerTimeoutMinutes', label: 'Provider timeout (min)', type: 'number', group: 'advanced' },
-    { key: 'stockQuerySuffix', label: 'Extra stock search keywords', type: 'text', group: 'advanced' },
+    {
+      key: 'pollIntervalSeconds',
+      label: 'Poll interval (s)',
+      type: 'number',
+      group: 'advanced',
+      showIf: { key: 'provider', equals: ['google_video'] },
+    },
+    {
+      key: 'providerTimeoutMinutes',
+      label: 'Provider timeout (min)',
+      type: 'number',
+      group: 'advanced',
+      showIf: { key: 'provider', equals: ['google_video'] },
+    },
+    {
+      key: 'stockQuerySuffix',
+      label: 'Extra stock search keywords',
+      type: 'text',
+      group: 'advanced',
+      help: 'For the local library these words are added to every scene when matching tags.',
+      showIf: { key: 'provider', equals: ['stock_video', 'stock_images', 'pixabay_video', 'pixabay_images', 'local_library', 'wikimedia'] },
+    },
+    {
+      key: 'stockSafeSearch',
+      label: 'Safe search (suitable for all ages)',
+      type: 'boolean',
+      group: 'advanced',
+      showIf: { key: 'provider', equals: ['pixabay_video', 'pixabay_images'] },
+    },
+    {
+      key: 'maxStockRequests',
+      label: 'Max Pixabay API requests per run',
+      type: 'number',
+      min: 1,
+      max: 90,
+      group: 'advanced',
+      help: 'Responses are cached for 24 hours and cached answers do not count. When the cap is reached, footage already found is reused.',
+      showIf: { key: 'provider', equals: ['pixabay_video', 'pixabay_images'] },
+    },
   ],
-  credential: { providers: ['gemini', 'pexels'], requiredInRealMode: false, label: 'Gemini API key (google_video) or Pexels key (stock)' },
+  credential: {
+    providers: ['gemini', 'pexels', 'pixabay'],
+    requiredInRealMode: false,
+    label: 'Provider credential',
+    byConfig: {
+      key: 'provider',
+      options: {
+        google_video: { providers: ['gemini'], label: 'Gemini API key' },
+        stock_video: { providers: ['pexels'], label: 'Pexels API key' },
+        stock_images: { providers: ['pexels'], label: 'Pexels API key' },
+        pixabay_video: { providers: ['pixabay'], label: 'Pixabay API key' },
+        pixabay_images: { providers: ['pixabay'], label: 'Pixabay API key' },
+      },
+    },
+  },
   provides: ['clips'],
   requires: ['content'],
   queue: 'video',
   timeoutMs: 60 * 60_000,
-  retry: defaultRetry,
+  // One extra attempt: a stock provider that is busy defers the node (persisted retryAt, status
+  // "Waiting for provider") instead of failing the run; Google video resumes its saved operation.
+  retry: { ...defaultRetry, maxAttempts: 4 },
   billable: true,
 };
 
 export const voiceoverConfig = z.object({
-  provider: z.enum(['demo', 'google_tts']).default('demo'),
+  provider: z.enum(['demo', 'google_tts', 'piper']).default('demo'),
   languageCode: z.string().max(35).default('en-US'),
   voiceName: z.string().max(80).default(''),
   speakingRate: z.number().min(0.25).max(4).default(1),
   pitch: z.number().min(-20).max(20).default(0),
   audioEncoding: z.enum(['MP3', 'LINEAR16', 'OGG_OPUS']).default('MP3'),
+  /** Piper voice id (e.g. en_US-ljspeech-medium); empty = the server default (PIPER_DEFAULT_VOICE). */
+  piperVoice: z
+    .string()
+    .max(80)
+    .regex(/^$|^[a-z]{2,3}_[A-Z]{2}-[a-z0-9_]{1,40}-(x_low|low|medium|high)$/, 'Select an installed Piper voice')
+    .default(''),
+  /** Piper: seconds of silence after each sentence (--sentence-silence). */
+  sentenceSilence: z.number().min(0).max(2).default(0.2),
+  /** Piper: volume multiplier applied after Piper's peak normalisation (--volume). */
+  voiceVolume: z.number().min(0.1).max(3).default(1),
+  /** Piper: EBU R128 loudness normalisation of each scene with FFmpeg (loudnorm, -16 LUFS). */
+  normalizeLoudness: z.boolean().default(true),
 });
+
+const PIPER_ONLY = { key: 'provider', equals: ['piper'] };
+const GOOGLE_ONLY = { key: 'provider', equals: ['google_tts'] };
 
 export const voiceover: NodeDefinition<typeof voiceoverConfig> = {
   type: 'audio.voiceover',
   version: 1,
   displayName: 'Voiceover',
   description:
-    'Synthesises narration per scene with Google Cloud Text-to-Speech and measures real durations with FFprobe. Demo mode produces a labelled placeholder tone.',
+    'Synthesises narration per scene with Piper (free, local) or Google Cloud Text-to-Speech and measures real durations with FFprobe. The demo provider produces silent placeholder audio.',
   category: 'video',
   icon: 'Mic',
   isTrigger: false,
@@ -393,19 +698,64 @@ export const voiceover: NodeDefinition<typeof voiceoverConfig> = {
       label: 'Provider',
       type: 'select',
       options: [
-        { value: 'demo', label: 'Demo placeholder audio (not speech)' },
+        { value: 'piper', label: 'Piper TTS — Free / Local' },
         { value: 'google_tts', label: 'Google Cloud Text-to-Speech' },
+        { value: 'demo', label: 'Demo placeholder audio (not speech)' },
       ],
     },
-    { key: 'languageCode', label: 'Language code', type: 'text' },
-    { key: 'voiceName', label: 'Voice name', type: 'text', placeholder: 'e.g. en-US-Neural2-C (blank = default)' },
-    { key: 'speakingRate', label: 'Speaking rate', type: 'number', min: 0.25, max: 4, step: 0.05 },
-    { key: 'pitch', label: 'Pitch', type: 'number', min: -20, max: 20, step: 0.5 },
+    {
+      key: 'piperVoice',
+      label: 'Voice',
+      type: 'piper-voice',
+      showIf: PIPER_ONLY,
+      help: 'Installed Piper voices. Manage voices under Integrations → Piper TTS.',
+    },
+    { key: 'languageCode', label: 'Language code', type: 'text', showIf: GOOGLE_ONLY },
+    { key: 'voiceName', label: 'Voice name', type: 'text', placeholder: 'e.g. en-US-Neural2-C (blank = default)', showIf: GOOGLE_ONLY },
+    {
+      key: 'speakingRate',
+      label: 'Speaking rate',
+      type: 'number',
+      min: 0.25,
+      max: 4,
+      step: 0.05,
+      help: 'Piper supports 0.5–2 (1 = natural speed); Google supports 0.25–4.',
+    },
+    {
+      key: 'sentenceSilence',
+      label: 'Pause after each sentence (seconds)',
+      type: 'number',
+      min: 0,
+      max: 2,
+      step: 0.05,
+      showIf: PIPER_ONLY,
+    },
+    { key: 'pitch', label: 'Pitch', type: 'number', min: -20, max: 20, step: 0.5, showIf: GOOGLE_ONLY },
+    {
+      key: 'voiceVolume',
+      label: 'Voice volume',
+      type: 'number',
+      min: 0.1,
+      max: 3,
+      step: 0.05,
+      group: 'advanced',
+      showIf: PIPER_ONLY,
+      help: 'Multiplier applied after Piper’s peak normalisation (1 = unchanged).',
+    },
+    {
+      key: 'normalizeLoudness',
+      label: 'Normalise loudness (−16 LUFS)',
+      type: 'boolean',
+      group: 'advanced',
+      showIf: PIPER_ONLY,
+      help: 'Evens out loudness between scenes with FFmpeg’s loudnorm filter.',
+    },
     {
       key: 'audioEncoding',
       label: 'Audio format',
       type: 'select',
       group: 'advanced',
+      showIf: GOOGLE_ONLY,
       options: [
         { value: 'MP3', label: 'MP3' },
         { value: 'LINEAR16', label: 'WAV (LINEAR16)' },
@@ -413,7 +763,13 @@ export const voiceover: NodeDefinition<typeof voiceoverConfig> = {
       ],
     },
   ],
-  credential: { providers: ['google_tts'], requiredInRealMode: true, label: 'Google Cloud TTS API key' },
+  credential: {
+    providers: ['google_tts'],
+    requiredInRealMode: true,
+    label: 'Google Cloud TTS API key',
+    // Piper and the demo provider are local and need no credential.
+    byConfig: { key: 'provider', options: { google_tts: { providers: ['google_tts'], label: 'Google Cloud TTS API key' } } },
+  },
   provides: ['voiceover'],
   requires: ['content'],
   queue: 'ai',

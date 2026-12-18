@@ -6,7 +6,7 @@ import {
   type WorkflowNode,
   workflowDefinitionSchema,
 } from '@studio/shared';
-import { getNodeDefinition, parseNodeConfig } from '@studio/node-registry';
+import { credentialSpecFor, getNodeDefinition, parseNodeConfig } from '@studio/node-registry';
 
 export interface WorkflowGraph {
   nodes: Map<string, WorkflowNode>;
@@ -110,6 +110,60 @@ export interface ValidateOptions {
   demoMode: boolean;
   /** Ids of credentials owned by the user, with their provider, for reference checks. */
   credentials?: Map<string, string>;
+  /** Contents of the owner's Local Stock Media Library (checked when a node uses it). */
+  mediaLibrary?: MediaLibrarySummary;
+  /** Whether the server has the contact details Wikimedia requires in the User-Agent (WIKIMEDIA_CONTACT). */
+  wikimediaContactConfigured?: boolean;
+}
+
+/** Counts of usable items in a Local Stock Media Library, overall and per (lower-case) category. */
+export interface MediaLibrarySummary {
+  videos: number;
+  images: number;
+  landscape: number;
+  portrait: number;
+  square: number;
+  categories: Record<string, { videos: number; images: number }>;
+}
+
+/** Fewer items than this and consecutive scenes visibly repeat the same footage. */
+export const MEDIA_LIBRARY_LOW_WATERMARK = 3;
+
+function checkMediaLibrary(
+  node: { id: string },
+  displayName: string,
+  config: Record<string, unknown>,
+  lib: MediaLibrarySummary,
+  issues: ValidationIssue[],
+): void {
+  const allowImages = config.libraryAllowImages !== false;
+  const category = typeof config.libraryCategory === 'string' ? config.libraryCategory.trim().toLowerCase() : '';
+  const counts = category ? (lib.categories[category] ?? { videos: 0, images: 0 }) : { videos: lib.videos, images: lib.images };
+  const usable = counts.videos + (allowImages ? counts.images : 0);
+  const where = category ? ` in category "${category}"` : '';
+  if (usable === 0) {
+    const hint =
+      !allowImages && counts.images > 0
+        ? ` It has ${counts.images} photo(s), but "Also use photos" is off.`
+        : category && lib.videos + lib.images > 0
+          ? ` Other categories: ${Object.keys(lib.categories).join(', ') || '(none set)'}.`
+          : '';
+    issues.push({
+      severity: 'error',
+      code: 'MEDIA_LIBRARY_EMPTY',
+      message: `${displayName}: the Local Stock Media Library has no usable ${allowImages ? 'videos or photos' : 'videos'}${where}.${hint} Upload licensed media under Settings → Media library.`,
+      nodeId: node.id,
+    });
+    return;
+  }
+  if (usable < MEDIA_LIBRARY_LOW_WATERMARK) {
+    issues.push({
+      severity: 'warning',
+      code: 'MEDIA_LIBRARY_SMALL',
+      message: `${displayName}: only ${usable} usable item(s)${where} in the Local Stock Media Library; scenes will reuse the same footage. Add more media for variety.`,
+      nodeId: node.id,
+    });
+  }
 }
 
 /**
@@ -157,8 +211,11 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions): Validat
       const config = cfg.success ? cfg.data : {};
       const usesDemoProvider = config.provider === 'demo';
       const credId = node.data.credentialId;
+      // The accepted credential can depend on the configuration (e.g. Video Generation provider).
+      const spec = credentialSpecFor(nd, config);
       if (credId && opts.credentials) {
         const provider = opts.credentials.get(credId);
+        const accepted = spec?.providers ?? nd.credential.providers;
         if (!provider) {
           issues.push({
             severity: 'error',
@@ -166,20 +223,20 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions): Validat
             message: `${nd.displayName}: selected credential no longer exists`,
             nodeId: node.id,
           });
-        } else if (!nd.credential.providers.includes(provider as never)) {
+        } else if (!accepted.includes(provider as never)) {
           issues.push({
             severity: 'error',
             code: 'CREDENTIAL_TYPE',
-            message: `${nd.displayName}: credential type "${provider}" is not accepted`,
+            message: `${nd.displayName}: credential type "${provider}" is not accepted${spec ? ` (select a ${spec.label})` : ''}`,
             nodeId: node.id,
           });
         }
       }
-      if (!opts.demoMode && nd.credential.requiredInRealMode && !usesDemoProvider && !credId) {
+      if (!opts.demoMode && spec?.requiredInRealMode && !usesDemoProvider && !credId) {
         issues.push({
           severity: 'error',
           code: 'CREDENTIAL_REQUIRED',
-          message: `${nd.displayName}: select a ${nd.credential.label} (required outside demo mode)`,
+          message: `${nd.displayName}: select a ${spec.label} (required outside demo mode)`,
           nodeId: node.id,
         });
       }
@@ -188,6 +245,34 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions): Validat
           severity: 'warning',
           code: 'DEMO_PROVIDER_IN_REAL_MODE',
           message: `${nd.displayName}: uses the demo provider; output will be clearly labelled as demo media`,
+          nodeId: node.id,
+        });
+      }
+    }
+    if (node.type === 'video.generate' && cfg.success && cfg.data.provider === 'local_library' && opts.mediaLibrary) {
+      checkMediaLibrary(node, nd.displayName, cfg.data, opts.mediaLibrary, issues);
+    }
+    if (
+      node.type === 'video.generate' &&
+      cfg.success &&
+      cfg.data.provider === 'wikimedia' &&
+      !opts.demoMode &&
+      opts.wikimediaContactConfigured === false
+    ) {
+      issues.push({
+        severity: 'error',
+        code: 'WIKIMEDIA_CONTACT_MISSING',
+        message: `${nd.displayName}: Wikimedia Commons needs contact details. Set WIKIMEDIA_CONTACT in .env to your email address or website and restart the server (Wikimedia's User-Agent policy blocks anonymous clients).`,
+        nodeId: node.id,
+      });
+    }
+    if (node.type === 'ai.gemini' && cfg.success && typeof cfg.data.maxWaitMinutes === 'number') {
+      const limit = def.settings.executionTimeoutMinutes;
+      if (cfg.data.maxWaitMinutes >= limit) {
+        issues.push({
+          severity: 'warning',
+          code: 'GEMINI_WAIT_EXCEEDS_LIMIT',
+          message: `${nd.displayName}: maximum waiting time (${cfg.data.maxWaitMinutes} min) is not shorter than the workflow's execution time limit (${limit} min); the run would hit the limit before Gemini's last retry`,
           nodeId: node.id,
         });
       }

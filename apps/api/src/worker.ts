@@ -2,7 +2,7 @@ import { hostname } from 'node:os';
 import { Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { NODE_QUEUES, type NodeQueue } from '@studio/node-registry';
-import { cleanupWorkDir, createRuntime } from './bootstrap.js';
+import { RECOVERY_INTERVAL_MS, cleanupWorkDir, createRuntime } from './bootstrap.js';
 import { env } from './config/env.js';
 import { createContext } from './context.js';
 import { logger } from './lib/logger.js';
@@ -63,10 +63,10 @@ async function main() {
     await redis.set(workerKey, JSON.stringify({ queues: selected, at: new Date().toISOString() }), 'EX', 60).catch(() => undefined);
   };
   const recover = async () => {
-    const got = await redis.set('studio:lock:recovery', workerKey, 'PX', 240_000, 'NX').catch(() => null);
+    const got = await redis.set('studio:lock:recovery', workerKey, 'PX', RECOVERY_INTERVAL_MS - 5_000, 'NX').catch(() => null);
     if (got !== 'OK') return;
     const r = await runtime.recover();
-    if (r.requeued || r.timedOut) logger.info(r, 'recovery sweep');
+    if (r.requeued || r.timedOut || r.cancelled) logger.info(r, 'recovery sweep');
     await cleanupWorkDir(app);
   };
   await heartbeat();
@@ -76,7 +76,7 @@ async function main() {
   }
   await recover().catch((err: unknown) => logger.error({ err }, 'recovery failed'));
   const hb = setInterval(() => void heartbeat(), 20_000);
-  const rec = setInterval(() => void recover().catch((err: unknown) => logger.error({ err }, 'recovery failed')), 5 * 60_000);
+  const rec = setInterval(() => void recover().catch((err: unknown) => logger.error({ err }, 'recovery failed')), RECOVERY_INTERVAL_MS);
 
   let closing = false;
   const shutdown = async (signal: string) => {

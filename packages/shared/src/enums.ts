@@ -20,6 +20,14 @@ export const TERMINAL_EXECUTION_STATUSES: readonly ExecutionStatus[] = ['SUCCESS
 export const NODE_STATUSES = ['IDLE', 'PENDING', 'RUNNING', 'WAITING', 'SUCCESS', 'FAILED', 'SKIPPED', 'CANCELLED'] as const;
 export type NodeStatus = (typeof NODE_STATUSES)[number];
 
+/**
+ * Finer, display-only detail next to a node status: a PENDING node may be "retrying" (after a
+ * transient error) or "waiting_for_provider" (rate limited / provider busy, delayed retry); a
+ * RUNNING or SUCCESS node may be "using_fallback" (substitute media instead of the chosen provider).
+ */
+export const NODE_STATUS_DETAILS = ['retrying', 'waiting_for_provider', 'using_fallback'] as const;
+export type NodeStatusDetail = (typeof NODE_STATUS_DETAILS)[number];
+
 export const TRIGGER_TYPES = ['MANUAL', 'SCHEDULE', 'WEBHOOK', 'RETRY'] as const;
 export type TriggerType = (typeof TRIGGER_TYPES)[number];
 
@@ -49,7 +57,7 @@ export type PrivacyStatus = (typeof PRIVACY_STATUSES)[number];
 export const APPROVAL_STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'REGENERATE'] as const;
 export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
 
-export const CREDENTIAL_PROVIDERS = ['gemini', 'google_tts', 'youtube', 'pexels', 's3', 'http_header'] as const;
+export const CREDENTIAL_PROVIDERS = ['gemini', 'google_tts', 'youtube', 'pexels', 'pixabay', 's3', 'http_header'] as const;
 export type CredentialProvider = (typeof CREDENTIAL_PROVIDERS)[number];
 
 export const LOG_LEVELS = ['debug', 'info', 'warn', 'error'] as const;
