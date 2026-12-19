@@ -1,0 +1,134 @@
+# Builds the API/worker and web images, starts the full stack with docker compose (demo mode, throwaway secrets)
+# and smoke-tests it. On main, pushes the tested images to GitHub Container Registry (ghcr.io).
+# Nothing here deploys the application anywhere.
+
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compose-smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create a throwaway .env (random secrets, demo mode)
+        run: |
+          sed -e "s|^AUTH_SECRET=.*|AUTH_SECRET=$(openssl rand -hex 32)|" \
+              -e "s|^ENCRYPTION_KEY=.*|ENCRYPTION_KEY=$(openssl rand -hex 32)|" \
+              -e "s|^DEMO_MODE=.*|DEMO_MODE=true|" .env.example > .env
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)" >> .env
+          grep -q '^AUTH_SECRET=[0-9a-f]\{64\}$' .env
+
+      - name: Validate compose file
+        run: docker compose config --quiet
+
+      - name: Build images
+        run: docker compose build
+
+      - name: Start the stack
+        run: docker compose up -d --wait --wait-timeout 300
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          base=http://localhost:8080
+          hdr=(-H 'content-type: application/json' -H 'x-studio-csrf: 1' -H "origin: $base")
+
+          echo '--- SPA served by nginx'
+          curl -fsS "$base/" | grep -q '<div id="root">'
+          curl -fsS "$base/executions/deep-link" | grep -q '<div id="root">'
+
+          echo '--- health (database, redis, worker heartbeat, demo mode)'
+          for i in $(seq 1 30); do
+            h=$(curl -fsS "$base/api/system/health" || true)
+            echo "$h" | jq -e '.checks.workers.ok == true' >/dev/null 2>&1 && break
+            sleep 2
+          done
+          echo "$h" | jq '{status, demoMode, queueDriver, checks}'
+          echo "$h" | jq -e '.checks.database.ok and .checks.redis.ok and .checks.workers.ok and .demoMode == true and .queueDriver == "bullmq"' >/dev/null
+
+          echo '--- bootstrap admin, session cookie, authenticated health'
+          jar=$(mktemp)
+          curl -fsS -c "$jar" "${hdr[@]}" -X POST "$base/api/auth/register" \
+            -d '{"email":"ci-admin@example.test","name":"CI","password":"Ci-Smoke-Password-123"}' | jq -e '.user.role == "ADMIN"' >/dev/null
+          curl -fsS -b "$jar" "$base/api/auth/me" | jq -e '.user.email == "ci-admin@example.test"' >/dev/null
+          curl -fsS -b "$jar" "$base/api/system/health" | jq -e '.checks.ffmpeg.ok and .checks.storage.ok' >/dev/null
+          echo '--- example workflows are not active'
+          curl -fsS -b "$jar" "$base/api/workflows" | jq -e '[.. | objects | select(has("status")) | .status] | all(. != "ACTIVE")' >/dev/null
+
+          echo '--- Piper TTS synthesises the bundled voice inside the container'
+          docker compose exec -T api sh -c 'echo "Container check." | /opt/piper/venv/bin/python -m piper -m /opt/piper/models/en_US-ljspeech-medium.onnx -f /opt/piper/temp/ci.wav && test -s /opt/piper/temp/ci.wav && rm /opt/piper/temp/ci.wav'
+          docker compose exec -T api ffmpeg -hide_banner -version | head -1
+
+          echo '--- restart keeps data (volumes) and re-runs migrations safely'
+          docker compose restart api worker
+          docker compose up -d --wait --wait-timeout 180
+          curl -fsS -b "$jar" "$base/api/auth/me" | jq -e '.user.role == "ADMIN"' >/dev/null
+          echo 'smoke test passed'
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+
+      - name: Save images for publishing
+        if: github.event_name != 'pull_request'
+        run: docker save yt-video-gen-api:local yt-video-gen-web:local | gzip > images.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: images
+          path: images.tar.gz
+          retention-days: 1
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
+
+  publish-ghcr:
+    # Publishes the exact images that passed the smoke test. Does not deploy them.
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: compose-smoke-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+      - run: gunzip -c images.tar.gz | docker load
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag and push
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags=("sha-${GITHUB_SHA::7}")
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then tags+=(latest); fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tags+=("${GITHUB_REF_NAME}"); fi
+          for t in "${tags[@]}"; do
+            docker tag yt-video-gen-api:local "$repo-api:$t"
+            docker tag yt-video-gen-web:local "$repo-web:$t"
+            docker push "$repo-api:$t"
+            docker push "$repo-web:$t"
+          done
+          echo "Pushed $repo-api and $repo-web: ${tags[*]}"

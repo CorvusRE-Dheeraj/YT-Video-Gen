@@ -115,6 +115,11 @@ See [docs/node-development.md](docs/node-development.md). In short: add the defi
   - Progress stages come from `STUDIO_STAGES`. Node rows are created lazily, so "no row" means not reached yet.
 - `finalize()` sets the terminal status, closes the nodes and releases the `ExecutionLock` in **one transaction**. Keep it that way: readers must never see a terminal execution that still holds the lock.
 
+- **Deployment.** Two topologies (docs/deployment.md): single-host Docker Compose (same origin, `SameSite=Strict`, recommended) and GitHub Pages frontend + separately hosted API (`COOKIE_SAMESITE=none`, `PUBLIC_FRONTEND_URL`, repository variable `API_BASE_URL`).
+  - Frontend code must build API and media URLs with `apiUrl()` and in-app links outside the router with `appUrl()` (`apps/web/src/lib/config.ts`), never hard-coded `/api` or `/` paths, so the Pages base path `/YT-Video-Gen/` keeps working.
+  - Compose overrides container paths, `NODE_ENV` and `QUEUE_DRIVER` over `.env`; keep that list in step with new path-like env vars.
+  - Piper in the image is pinned to 1.8.0 (`docker/api.Dockerfile`).
+
 ## For future sessions
 
 - Before claiming anything works, run the relevant tests and report the actual results.

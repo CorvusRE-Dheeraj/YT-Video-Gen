@@ -7,6 +7,7 @@ import { formatBytes } from '../lib/format';
 import type { LibraryAsset, LibraryResponse, LibrarySummary } from '../lib/types';
 import { ConfirmDialog, Dialog } from './ui/dialog';
 import { Badge, Button, Card, CardHeader, Field, Input, LoadingBlock, Select, Textarea } from './ui/primitives';
+import { apiUrl } from '../lib/config';
 
 /**
  * Local Stock Media Library (Settings → Media library): the user's own licensed
@@ -20,7 +21,7 @@ export function useMediaLibrary() {
   return useQuery({ queryKey: LIBRARY_KEY, queryFn: () => api.get<LibraryResponse>('/media-library') });
 }
 
-export const libraryFileUrl = (id: string) => `/api/media-library/${encodeURIComponent(id)}/file`;
+export const libraryFileUrl = (id: string) => apiUrl(`/api/media-library/${encodeURIComponent(id)}/file`);
 
 function orientation(a: Pick<LibraryAsset, 'width' | 'height'>): 'landscape' | 'portrait' | 'square' {
   const w = a.width ?? 0;

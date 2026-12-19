@@ -4,7 +4,14 @@ import { defineConfig } from 'vite';
 
 const apiTarget = process.env.VITE_API_PROXY ?? 'http://localhost:4000';
 
+/** '/' locally and in Docker; '/YT-Video-Gen/' for GitHub Pages project sites. Always with leading and trailing slash. */
+function basePath(raw: string | undefined): string {
+  const p = (raw ?? '/').trim().replace(/^\/*/, '/').replace(/\/*$/, '/');
+  return p === '//' ? '/' : p;
+}
+
 export default defineConfig({
+  base: basePath(process.env.VITE_BASE_PATH),
   plugins: [react(), tailwindcss()],
   server: {
     port: 5173,

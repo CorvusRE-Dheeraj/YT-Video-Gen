@@ -3,6 +3,7 @@ import { BookOpen, ExternalLink } from 'lucide-react';
 import { NodeIcon } from '../components/node-icon';
 import { Card, CardHeader, Kbd, PageHeader } from '../components/ui/primitives';
 import { usePageTitle } from '../stores/header';
+import { apiUrl } from '../lib/config';
 
 const SHORTCUTS: [string, string][] = [
   ['Ctrl S', 'Save workflow'],
@@ -85,7 +86,12 @@ export default function Help() {
           <CardHeader title="Resources" />
           <ul className="space-y-2 p-4 text-sm">
             <li>
-              <a href="/api/docs" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-accent hover:underline">
+              <a
+                href={apiUrl('/api/docs')}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 text-accent hover:underline"
+              >
                 <BookOpen className="h-4 w-4" /> REST API reference (OpenAPI) <ExternalLink className="h-3 w-3" />
               </a>
             </li>

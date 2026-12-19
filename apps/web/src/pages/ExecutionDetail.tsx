@@ -31,6 +31,7 @@ import { formatCost, formatDateTime, formatDuration, formatNumber, titleCase } f
 import type { ExecutionDetail as Detail, ExecutionLog } from '../lib/types';
 import { usePageTitle } from '../stores/header';
 import { useUi } from '../stores/ui';
+import { apiUrl } from '../lib/config';
 
 const nodeTypes: NodeTypes = Object.fromEntries(NODE_DEFINITIONS.map((d) => [d.type, StudioNodeView]));
 
@@ -66,7 +67,7 @@ function ApprovalCard({ detail }: { detail: Detail }) {
       <CardHeader title="Approval required" description={approval.instructions ?? 'Review the video before it is published.'} />
       <div className="grid gap-4 p-4 lg:grid-cols-2">
         <video
-          src={`/api/videos/${detail.video.id}/preview`}
+          src={apiUrl(`/api/videos/${detail.video.id}/preview`)}
           controls
           preload="metadata"
           className="aspect-video w-full rounded-lg bg-black"
@@ -74,7 +75,7 @@ function ApprovalCard({ detail }: { detail: Detail }) {
         >
           <track
             kind="captions"
-            src={`/api/videos/${detail.video.id}/subtitles?format=vtt&download=0`}
+            src={apiUrl(`/api/videos/${detail.video.id}/subtitles?format=vtt&download=0`)}
             srcLang="en"
             label="Captions"
             default
@@ -411,7 +412,7 @@ function Inner({ detail }: { detail: Detail }) {
             {detail.video ? (
               <div className="space-y-2">
                 <video
-                  src={`/api/videos/${detail.video.id}/preview`}
+                  src={apiUrl(`/api/videos/${detail.video.id}/preview`)}
                   controls
                   preload="metadata"
                   className="aspect-video w-full rounded-lg bg-black"

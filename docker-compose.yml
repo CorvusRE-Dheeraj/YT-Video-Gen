@@ -1,17 +1,44 @@
-# Full stack: PostgreSQL, Redis, API, worker and web (nginx).
-#   cp .env.example .env   # then set AUTH_SECRET and ENCRYPTION_KEY to random values
-#   docker compose up --build
-# Open http://localhost:8080
+# Full stack: PostgreSQL, Redis, API, worker (queues + scheduler + recovery) and web (nginx).
 #
-# Values below override .env so containers talk to each other by service name.
+#   cp .env.example .env        # set AUTH_SECRET, ENCRYPTION_KEY and POSTGRES_PASSWORD (see README "Production deployment")
+#   docker compose up -d --build
+#   open http://localhost:8080  (or PUBLIC_URL)
+#
+# HTTPS with automatic certificates (Caddy): set DOMAIN and PUBLIC_URL=https://<DOMAIN> in .env, then
+#   docker compose --profile https up -d --build
+#
+# Values below override .env so containers talk to each other by service name. The public address
+# comes from PUBLIC_URL; nothing here assumes localhost except the default for a local trial.
+# New deployments start in demo mode (no external requests, simulated uploads) unless DEMO_MODE=false.
 
 x-api-env: &api-env
   DATABASE_URL: postgresql://studio:${POSTGRES_PASSWORD:-studio}@postgres:5432/studio?schema=public
   REDIS_URL: redis://redis:6379
   QUEUE_DRIVER: bullmq
-  FRONTEND_URL: ${PUBLIC_URL:-http://localhost:8080}
+  # PUBLIC_FRONTEND_URL only when the UI is hosted elsewhere (for example GitHub Pages, including its /<repo> path).
+  FRONTEND_URL: ${PUBLIC_FRONTEND_URL:-${PUBLIC_URL:-http://localhost:8080}}
   API_URL: ${PUBLIC_URL:-http://localhost:8080}
   TRUST_PROXY: 'true'
+  DEMO_MODE: ${DEMO_MODE:-true}
+  COOKIE_SAMESITE: ${COOKIE_SAMESITE:-strict}
+  CORS_ORIGINS: ${CORS_ORIGINS:-}
+  # Container paths and runtime: always these, whatever development values .env contains.
+  NODE_ENV: production
+  PORT: '4000'
+  STORAGE_LOCAL_ROOT: /data/storage
+  WORK_DIR: /data/work
+  FFMPEG_PATH: /usr/bin/ffmpeg
+  FFPROBE_PATH: /usr/bin/ffprobe
+  FONT_FILE: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+  PIPER_HOME: /opt/piper
+  PIPER_MODELS_DIR: /opt/piper/models
+  PIPER_EXECUTABLE: ''
+
+x-api-image: &api-image
+  image: ${API_IMAGE:-yt-video-gen-api:local}
+  build:
+    context: .
+    dockerfile: docker/api.Dockerfile
 
 services:
   postgres:
@@ -31,7 +58,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    # BullMQ requires noeviction; AOF keeps queued jobs across restarts.
+    # BullMQ requires noeviction; AOF keeps queued jobs and repeatable schedules across restarts.
     command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
     volumes:
       - redisdata:/data
@@ -42,15 +69,15 @@ services:
       retries: 20
     restart: unless-stopped
 
+  # Applies pending migrations (`prisma migrate deploy`: never resets data) and serves the API.
   api:
-    build:
-      context: .
-      dockerfile: docker/api.Dockerfile
+    <<: *api-image
     env_file: .env
     environment:
       <<: *api-env
     volumes:
       - media:/data
+      - piper-voices:/opt/piper/models
     depends_on:
       postgres:
         condition: service_healthy
@@ -58,31 +85,59 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Runs queued node jobs, scheduled (cron) automations and the recovery sweep. No browser needed.
   worker:
-    build:
-      context: .
-      dockerfile: docker/api.Dockerfile
+    <<: *api-image
     command: ['node', 'apps/api/dist/worker.js']
     env_file: .env
     environment:
       <<: *api-env
     volumes:
       - media:/data
+      - piper-voices:/opt/piper/models
     depends_on:
       api:
         condition: service_healthy
     healthcheck:
-      disable: true
+      # Healthy while this container's worker heartbeat key (refreshed every 20 s, 60 s TTL) exists in Redis.
+      test:
+        - CMD
+        - node
+        - -e
+        - "const{Redis}=require('ioredis');const r=new Redis(process.env.REDIS_URL,{maxRetriesPerRequest:1});r.keys('studio:worker:'+require('os').hostname()+':*').then(k=>process.exit(k.length?0:1),()=>process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
     restart: unless-stopped
 
   web:
+    image: ${WEB_IMAGE:-yt-video-gen-web:local}
     build:
       context: .
       dockerfile: docker/web.Dockerfile
     ports:
-      - '${WEB_PORT:-8080}:80'
+      - '${WEB_BIND:-0.0.0.0}:${WEB_PORT:-8080}:80'
     depends_on:
       api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Optional TLS terminator (profile "https"): automatic Let's Encrypt certificates for DOMAIN.
+  caddy:
+    image: caddy:2-alpine
+    profiles: ['https']
+    environment:
+      DOMAIN: ${DOMAIN:-}
+    command: ['caddy', 'reverse-proxy', '--from', '${DOMAIN:-localhost}', '--to', 'web:80']
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      web:
         condition: service_healthy
     restart: unless-stopped
 
@@ -90,3 +145,6 @@ volumes:
   pgdata:
   redisdata:
   media:
+  piper-voices:
+  caddy-data:
+  caddy-config:

@@ -331,6 +331,19 @@ A simpler product layer on the existing backend. Details are in [docs/studio-ui.
 
 No test consumes paid API credits. All of them run in demo mode, without provider credentials.
 
+### Containerization and GitHub Pages frontend (2026-12-19)
+
+- **GitHub Pages showed README.md** because Pages was in legacy mode ("Deploy from a branch", `main` /). Fix: `.github/workflows/pages.yml` builds `apps/web` with `VITE_BASE_PATH=/<repo>/`, router `basename` from `import.meta.env.BASE_URL`, `404.html` SPA fallback, `.nojekyll`, no source maps, and deploys with `actions/deploy-pages`.
+  - **Owner action needed (admin only):** Settings → Pages → Source → **GitHub Actions**. The collaborator account cannot change it.
+  - The API address comes from the repository variable `API_BASE_URL` (`VITE_API_BASE_URL`). Without it the login page shows "Backend not configured" (`BACKEND_CONFIGURED`) and no API request is made.
+- Frontend URL handling: `apps/web/src/lib/config.ts` (`API_ROOT`, `apiUrl()`, `appUrl()`, `ROUTER_BASENAME`). All `/api/...` links (media, downloads, SSE, docs) go through `apiUrl`. Default build (base `/`, no API URL) behaves exactly as before.
+- Backend cross-site option (opt-in; defaults unchanged): `COOKIE_SAMESITE` (strict | lax | none; none forces Secure and needs an https `API_URL` in production), `CORS_ORIGINS`, `allowedOrigins()` shared by CORS and CSRF, CORP `cross-origin` only with `none`, OAuth callback redirects to `frontendBase()` (keeps the `/YT-Video-Gen` path).
+- Docker: Piper 1.8.0 + `en_US-ljspeech-medium` (size/MD5 verified by `docker/fetch-piper-voices.py`) installed in the API/worker image; compose pins container paths over `.env` values, `DEMO_MODE` default true, `PUBLIC_URL`/`PUBLIC_FRONTEND_URL`, worker heartbeat healthcheck, web `/healthz`, `piper-voices` volume, optional Caddy `https` profile. `.github/workflows/docker.yml` builds, runs a compose smoke test (incl. real Piper synthesis) and pushes to GHCR on `main`.
+- Verified locally (2026-12-19): typecheck, lint, format ✅; unit 222/222 ✅ (new `tests/unit/deployment.test.ts`); integration 92/92 ✅ (new `tests/integration/deployment.test.ts`: preflight, SameSite=None cookie, foreign origin rejected, default stays Strict); e2e 15/15 ✅; build ✅.
+  - Pages build emulated locally under `/YT-Video-Gen/` with Playwright: assets load, deep links work, notice shown with no API URL; with an isolated demo API on another site (localhost vs 127.0.0.1) sign-in, reloads of deep links and the `SameSite=None; Secure; HttpOnly` cookie work.
+  - **Docker was not run locally** (no engine on this machine). The Docker workflow on GitHub is the verification; see its run for the result.
+- Not verified: a real hosted backend (no host or domain chosen yet), Safari/Firefox-strict behaviour with third-party cookies (expected to fail in the Pages topology; recommend the single-host topology).
+
 ## Acceptance criteria
 
 Legend:

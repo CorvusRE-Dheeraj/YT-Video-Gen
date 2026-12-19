@@ -122,22 +122,25 @@ With Redis available, set `QUEUE_DRIVER=bullmq` and run `npm run dev`, which sta
 
 ## Docker setup
 
+One command starts the whole stack (PostgreSQL, Redis, API, worker, web) in **demo mode**:
+
 ```bash
-cp .env.example .env      # set AUTH_SECRET and ENCRYPTION_KEY to random values (see comments)
-docker compose up --build
+cp .env.example .env      # set AUTH_SECRET, ENCRYPTION_KEY (openssl rand -hex 32) and POSTGRES_PASSWORD
+docker compose up -d --build
 ```
 
-Open http://localhost:8080. Compose starts the following services:
+Open http://localhost:8080 and register: the first account becomes the administrator. Compose starts the following services:
 
 | Service | What it runs |
 | --- | --- |
-| `postgres` | PostgreSQL 17 |
-| `redis` | Redis 7 (AOF, `noeviction`) |
-| `api` | Runs migrations, then starts the server |
-| `worker` | BullMQ workers, with system FFmpeg and DejaVu fonts |
+| `postgres` | PostgreSQL 17 (`pgdata` volume) |
+| `redis` | Redis 7 (AOF, `noeviction`; queued jobs and schedules survive restarts) |
+| `api` | Applies migrations (`prisma migrate deploy`, never resets data), then starts the server |
+| `worker` | BullMQ workers, the scheduler (cron automations, no browser needed) and the recovery sweep. Includes FFmpeg, DejaVu fonts, Python with Piper TTS 1.8.0 and the public-domain voice `en_US-ljspeech-medium`. |
 | `web` | nginx serving the SPA and proxying `/api`, with SSE buffering disabled |
+| `caddy` | Optional (`--profile https`): automatic HTTPS for `DOMAIN` |
 
-Media and the work directory live in the `media` volume. *(The Docker files were written but could not be run on the development machine because Docker was not installed. See DEVELOPMENT_STATUS.md.)*
+Every service has a healthcheck and `restart: unless-stopped`. Data lives in named volumes (`pgdata`, `redisdata`, `media`, `piper-voices`). The images are built and smoke-tested in CI (`.github/workflows/docker.yml`) and published to `ghcr.io/corvusre-dheeraj/yt-video-gen-api` and `-web` from `main`. Full guide: [docs/deployment.md](docs/deployment.md).
 
 ## Environment configuration
 
@@ -151,7 +154,9 @@ All variables are documented in [.env.example](.env.example) and validated at st
 | `AUTH_SECRET` | ≥ 32 chars, random. `npm run check:env` generates one. |
 | `ENCRYPTION_KEY` | 32 bytes, base64 or hex. **Rotating it makes stored credentials unreadable.** |
 | `SESSION_TTL_HOURS`, `ALLOW_REGISTRATION` | Session lifetime; whether new accounts may register after the first admin |
-| `FRONTEND_URL`, `API_URL` | Origin checks, CORS and the OAuth redirect default |
+| `FRONTEND_URL`, `API_URL` | Origin checks, CORS and the OAuth redirect default. `FRONTEND_URL` may include a path (GitHub Pages: `https://<owner>.github.io/<repo>`). In Docker both come from `PUBLIC_URL` (and `PUBLIC_FRONTEND_URL`). |
+| `COOKIE_SAMESITE` | `strict` (default, same origin), `lax` (sibling subdomains) or `none` (frontend on another site such as GitHub Pages; requires HTTPS) |
+| `CORS_ORIGINS` | Extra allowed browser origins, comma-separated, no paths |
 | `TRUST_PROXY` | `true` behind a reverse proxy or load balancer |
 | `DEMO_MODE` | Initial mode only. Afterwards the mode is switched in *Settings → General* and stored in the database. |
 | `DEFAULT_TIMEZONE` | Default IANA timezone for schedules |
@@ -233,10 +238,16 @@ All tests run in demo mode without provider credentials, so **they never consume
 
 ## Production deployment
 
-1. Use `docker compose` (or the two Dockerfiles in `docker/`) behind HTTPS. Set `NODE_ENV=production`, `QUEUE_DRIVER=bullmq`, strong random `AUTH_SECRET`/`ENCRYPTION_KEY`, `FRONTEND_URL`/`API_URL` = your public origin, and `TRUST_PROXY=true` behind a proxy.
-2. Back up PostgreSQL and the `ENCRYPTION_KEY` together. Without the key, the credentials cannot be decrypted.
-3. Scale workers horizontally. Rendering is CPU-heavy, so consider a dedicated `WORKER_QUEUES=render` worker.
-4. Use S3-compatible storage when API and worker run on different hosts.
+See [docs/deployment.md](docs/deployment.md) for the full guide. Two topologies are supported:
+
+1. **Single host with Docker Compose (recommended).** `docker compose --profile https up -d --build` with `DOMAIN` and `PUBLIC_URL=https://<DOMAIN>` in `.env` gives automatic HTTPS, or put your own TLS proxy in front of `web`. Frontend and API share one origin, so the `SameSite=Strict` session cookie works in every browser.
+2. **Frontend on GitHub Pages, backend hosted separately.** `.github/workflows/pages.yml` builds the UI with the base path `/YT-Video-Gen/`, SPA deep-link fallback (`404.html`) and the API address from the repository variable `API_BASE_URL`, then deploys it to https://corvusre-dheeraj.github.io/YT-Video-Gen/. **A repository admin must set *Settings → Pages → Source* to "GitHub Actions"**; with "Deploy from a branch" GitHub shows this README instead of the app. The backend (Docker, HTTPS) needs `PUBLIC_FRONTEND_URL=https://corvusre-dheeraj.github.io/YT-Video-Gen` and `COOKIE_SAMESITE=none`. Browsers that block third-party cookies (Safari, Firefox strict mode) cannot keep a session in this topology.
+
+Other points:
+
+- Set strong random `AUTH_SECRET`, `ENCRYPTION_KEY` and `POSTGRES_PASSWORD`. Back up PostgreSQL and the `ENCRYPTION_KEY` together. Without the key, the credentials cannot be decrypted.
+- New deployments start in demo mode with no active automations. Switch to real mode in *Settings → General* only when ready.
+- Scale workers horizontally (`docker compose up -d --scale worker=3`). Rendering is CPU-heavy, so consider a dedicated `WORKER_QUEUES=render` worker. Use S3-compatible storage when API and worker run on different hosts.
 
 **Prerequisites checklist:**
 
@@ -245,13 +256,11 @@ All tests run in demo mode without provider credentials, so **they never consume
 - [ ] Migrations applied with `npx prisma migrate deploy`. The API container does this on start. Never run `migrate reset` against production.
 - [ ] Google Cloud: YouTube Data API v3 enabled, OAuth consent screen configured, and the redirect URI `{API_URL}/api/integrations/youtube/callback` registered. Unverified projects can upload only private videos.
 - [ ] `WIKIMEDIA_CONTACT` set if Wikimedia Commons is used.
-- [ ] Piper (optional): Python 3.11–3.14 in the worker image, then `npm run setup:piper`. Otherwise use a cloud voice or the demo voice.
+- [ ] Piper: included in the Docker image (piper-tts 1.8.0 and `en_US-ljspeech-medium`). Without Docker: Python 3.11–3.14, then `npm run setup:piper`.
 - [ ] FFmpeg and a TrueType font in the worker image. The provided Dockerfile installs both.
 - [ ] After the first login: enter prices in *Settings → Pricing*, set budgets, add credentials and connect YouTube. Switch to real mode in *Settings → General* only when ready.
 
-CI (`.github/workflows/ci.yml`) runs lint, format, typecheck, unit, integration, e2e and build on pushes to `main` and on pull requests. It runs in demo mode with no secrets and **does not deploy**.
-
-More detail: [docs/deployment.md](docs/deployment.md).
+CI (`.github/workflows/ci.yml`) runs lint, format, typecheck, unit, integration, e2e and build on pushes to `main` and on pull requests. `.github/workflows/docker.yml` builds the images and smoke-tests the compose stack, and on `main` pushes the tested images to GHCR. `.github/workflows/pages.yml` publishes the static frontend to GitHub Pages. All run in demo mode with no secrets, and **none of them deploys the backend**.
 
 ## Security considerations
 

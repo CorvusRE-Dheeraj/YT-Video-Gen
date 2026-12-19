@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-route
 import { AppShell } from './components/layout/AppShell';
 import { LoadingBlock } from './components/ui/primitives';
 import { useMe } from './hooks/auth';
+import { ROUTER_BASENAME } from './lib/config';
 import { LoginPage } from './pages/Login';
 
 const Overview = lazy(() => import('./pages/Overview'));
@@ -36,7 +37,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
 
 export function App() {
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={ROUTER_BASENAME || undefined}>
       <Suspense fallback={<LoadingBlock />}>
         <Routes>
           <Route path="/login" element={<LoginPage />} />

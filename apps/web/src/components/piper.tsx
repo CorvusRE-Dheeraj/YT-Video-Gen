@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { useCan } from '../hooks/auth';
 import { api, errorMessage } from '../lib/api';
+import { apiUrl } from '../lib/config';
 import type { PiperLicenseClass, PiperPreview, PiperStatus, PiperVoicesResponse } from '../lib/types';
 import { ConfirmDialog, Dialog } from './ui/dialog';
 import { Badge, Button, CodeBlock, Field, Select, Textarea } from './ui/primitives';
@@ -153,7 +154,14 @@ export function PiperPreviewPanel({
       ) : null}
       {preview.data ? (
         <div className="space-y-1.5 rounded-lg border border-line bg-surface-2 p-3">
-          <audio key={preview.data.id} controls autoPlay src={preview.data.url} className="w-full" data-testid="piper-preview-audio">
+          <audio
+            key={preview.data.id}
+            controls
+            autoPlay
+            src={apiUrl(preview.data.url)}
+            className="w-full"
+            data-testid="piper-preview-audio"
+          >
             <track kind="captions" />
           </audio>
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
@@ -161,7 +169,7 @@ export function PiperPreviewPanel({
               {preview.data.durationSeconds.toFixed(1)} s · {preview.data.voiceId} · {preview.data.sampleRate} Hz · generated locally in{' '}
               {(preview.data.elapsedMs / 1000).toFixed(1)} s
             </span>
-            <a href={`${preview.data.url}?download=1`} className="inline-flex items-center gap-1 text-accent hover:underline">
+            <a href={apiUrl(`${preview.data.url}?download=1`)} className="inline-flex items-center gap-1 text-accent hover:underline">
               <Download className="h-3 w-3" /> Download WAV
             </a>
           </div>

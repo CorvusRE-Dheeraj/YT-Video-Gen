@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { Button, Field, Input, LoadingBlock } from '../components/ui/primitives';
 import { useMe } from '../hooks/auth';
 import { api, errorMessage } from '../lib/api';
+import { BACKEND_CONFIGURED } from '../lib/config';
 import type { User } from '../lib/types';
 
 const loginSchema = z.object({
@@ -27,7 +28,11 @@ type SetupValues = z.infer<typeof setupSchema>;
 
 export function LoginPage() {
   const { data: me, isLoading } = useMe();
-  const { data: boot } = useQuery({ queryKey: ['bootstrap'], queryFn: () => api.get<{ needsSetup: boolean }>('/auth/bootstrap') });
+  const { data: boot } = useQuery({
+    queryKey: ['bootstrap'],
+    queryFn: () => api.get<{ needsSetup: boolean }>('/auth/bootstrap'),
+    enabled: BACKEND_CONFIGURED,
+  });
   const qc = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
@@ -60,12 +65,25 @@ export function LoginPage() {
     <div className="flex min-h-full items-center justify-center bg-bg p-6">
       <div className="w-full max-w-sm">
         <div className="mb-8 flex flex-col items-center text-center">
-          <img src="/favicon.svg" alt="" className="mb-4 h-12 w-12" />
+          <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="mb-4 h-12 w-12" />
           <h1 className="text-xl font-semibold">AI Video Studio</h1>
           <p className="mt-1 text-sm text-muted">
             {setup ? 'Create the administrator account to get started.' : 'Sign in to your workspace.'}
           </p>
         </div>
+        {!BACKEND_CONFIGURED ? (
+          <div
+            role="alert"
+            className="mb-4 rounded-xl border border-warning/40 bg-warning/10 px-4 py-3 text-sm"
+            data-testid="backend-missing"
+          >
+            <p className="font-medium">Backend not configured</p>
+            <p className="mt-1 text-muted">
+              This static build has no API URL. Set the repository variable <span className="font-mono">API_BASE_URL</span> to the HTTPS
+              address of the hosted API and publish again. See README → GitHub Pages.
+            </p>
+          </div>
+        ) : null}
         <form onSubmit={(e) => void onSubmit(e)} className="space-y-4 rounded-xl border border-line bg-surface p-6" noValidate>
           {setup ? (
             <Field label="Name" htmlFor="name" error={errors.name?.message}>

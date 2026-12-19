@@ -1,4 +1,5 @@
 import { CSRF_HEADER, CSRF_HEADER_VALUE } from '@studio/shared';
+import { API_ROOT, CROSS_ORIGIN_API } from './config';
 
 /** Error returned by the API ({ error: { code, message, details } }). */
 export class ApiError extends Error {
@@ -30,9 +31,10 @@ export function setUnauthorizedHandler(fn: () => void) {
 
 async function request<T>(method: string, path: string, body?: unknown, query?: Query): Promise<T> {
   const isForm = typeof FormData !== 'undefined' && body instanceof FormData;
-  const res = await fetch(withQuery(`/api${path}`, query), {
+  const res = await fetch(withQuery(`${API_ROOT}${path}`, query), {
     method,
-    credentials: 'same-origin',
+    // A separately hosted API needs the session cookie on cross-origin requests.
+    credentials: CROSS_ORIGIN_API ? 'include' : 'same-origin',
     headers: {
       Accept: 'application/json',
       // Custom header + Origin check = CSRF protection for cookie sessions.
