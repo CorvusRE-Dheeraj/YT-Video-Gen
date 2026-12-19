@@ -22,6 +22,7 @@ import { cn, formatBytes, formatSeconds, relativeTime, titleCase } from '../lib/
 import type { GeneratedVideo, Paginated } from '../lib/types';
 import { usePageTitle } from '../stores/header';
 import { videoSources } from './video-sources';
+import { apiUrl } from '../lib/config';
 
 /** A real YouTube link only: simulated uploads never get a URL. */
 function realUpload(v: GeneratedVideo) {
@@ -132,7 +133,7 @@ export function VideoGrid({ published }: { published?: boolean }) {
                     <Card className="overflow-hidden transition-colors group-hover:border-line-strong">
                       <div className="relative aspect-video bg-surface-2">
                         {v.thumbnailPath ? (
-                          <img src={`/api/videos/${v.id}/thumbnail`} alt="" loading="lazy" className="h-full w-full object-cover" />
+                          <img src={apiUrl(`/api/videos/${v.id}/thumbnail`)} alt="" loading="lazy" className="h-full w-full object-cover" />
                         ) : (
                           <Clapperboard className="absolute inset-0 m-auto h-8 w-8 text-faint" aria-hidden />
                         )}
@@ -187,7 +188,12 @@ export function VideoGrid({ published }: { published?: boolean }) {
                           <div className="flex items-center gap-3">
                             <div className="relative h-10 w-16 shrink-0 overflow-hidden rounded bg-surface-2">
                               {v.thumbnailPath ? (
-                                <img src={`/api/videos/${v.id}/thumbnail`} alt="" loading="lazy" className="h-full w-full object-cover" />
+                                <img
+                                  src={apiUrl(`/api/videos/${v.id}/thumbnail`)}
+                                  alt=""
+                                  loading="lazy"
+                                  className="h-full w-full object-cover"
+                                />
                               ) : (
                                 <Clapperboard className="absolute inset-0 m-auto h-4 w-4 text-faint" aria-hidden />
                               )}
@@ -219,7 +225,7 @@ export function VideoGrid({ published }: { published?: boolean }) {
                         <td className="px-4 py-2">
                           <div className="flex justify-end gap-1">
                             {v.videoPath && v.status !== 'FAILED' && v.status !== 'GENERATING' ? (
-                              <a href={`/api/videos/${v.id}/download`} aria-label={`Download ${v.title}`} title="Download MP4">
+                              <a href={apiUrl(`/api/videos/${v.id}/download`)} aria-label={`Download ${v.title}`} title="Download MP4">
                                 <Button size="icon-sm" variant="ghost">
                                   <Download className="h-4 w-4" />
                                 </Button>

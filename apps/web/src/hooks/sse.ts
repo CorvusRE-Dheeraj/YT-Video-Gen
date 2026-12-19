@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { apiUrl } from '../lib/config';
 
 /**
  * Subscribe to a Server-Sent Events endpoint. EventSource reconnects
@@ -9,7 +10,7 @@ export function useEventStream<T>(path: string | null, onEvent: (event: T) => vo
   handler.current = onEvent;
   useEffect(() => {
     if (!path) return;
-    const es = new EventSource(`/api${path}`, { withCredentials: true });
+    const es = new EventSource(apiUrl(path), { withCredentials: true });
     es.onmessage = (msg) => {
       try {
         handler.current(JSON.parse(msg.data) as T);

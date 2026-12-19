@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Role } from '@studio/shared';
 import { api } from '../lib/api';
+import { BACKEND_CONFIGURED } from '../lib/config';
 import type { User } from '../lib/types';
 
 export function useMe() {
@@ -16,6 +17,8 @@ export function useMe() {
     },
     staleTime: 60_000,
     retry: false,
+    // A static build without an API URL has nobody to ask: show the sign-in page with guidance.
+    enabled: BACKEND_CONFIGURED,
   });
 }
 

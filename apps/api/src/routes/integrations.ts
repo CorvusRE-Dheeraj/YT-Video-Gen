@@ -14,7 +14,7 @@ import {
 } from '@studio/provider-adapters';
 import { StudioError, toStudioError } from '@studio/shared';
 import { z } from 'zod';
-import { googleOAuthConfigured, googleRedirectUri } from '../config/env.js';
+import { frontendBase, googleOAuthConfigured, googleRedirectUri } from '../config/env.js';
 import type { AppContext } from '../context.js';
 import { requireRole } from '../http/auth.js';
 import { param, parse, user } from '../http/util.js';
@@ -215,7 +215,7 @@ export function integrationsRouter(app: AppContext): Router {
    * bound to the user who started the flow, and expires after 10 minutes.
    */
   r.get('/youtube/callback', async (req, res) => {
-    const front = app.env.FRONTEND_URL;
+    const front = frontendBase(app.env);
     const done = (status: 'connected' | 'error', message?: string) =>
       res.redirect(`${front}/integrations?youtube=${status}${message ? `&message=${encodeURIComponent(message.slice(0, 200))}` : ''}`);
     const q = z

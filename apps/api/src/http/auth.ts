@@ -1,6 +1,7 @@
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { SignJWT, jwtVerify } from 'jose';
 import { CSRF_HEADER, CSRF_HEADER_VALUE, type Role, StudioError } from '@studio/shared';
+import { allowedOrigins, sessionCookieOptions } from '../config/env.js';
 import type { AppContext } from '../context.js';
 
 export const SESSION_COOKIE = 'studio_session';
@@ -27,7 +28,7 @@ function secretKey(app: AppContext): Uint8Array {
   return new TextEncoder().encode(app.env.AUTH_SECRET);
 }
 
-/** Create a DB-backed session and set it as an HTTP-only, SameSite=Strict cookie. */
+/** Create a DB-backed session and set it as an HTTP-only cookie (SameSite=Strict unless COOKIE_SAMESITE says otherwise). */
 export async function startSession(app: AppContext, req: Request, res: Response, user: { id: string; role: Role }): Promise<void> {
   const ttlMs = app.env.SESSION_TTL_HOURS * 3600_000;
   const session = await app.prisma.session.create({
@@ -47,8 +48,7 @@ export async function startSession(app: AppContext, req: Request, res: Response,
     .sign(secretKey(app));
   res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
-    secure: app.env.NODE_ENV === 'production',
-    sameSite: 'strict',
+    ...sessionCookieOptions(app.env),
     path: '/',
     maxAge: ttlMs,
   });
@@ -56,7 +56,7 @@ export async function startSession(app: AppContext, req: Request, res: Response,
 
 export async function endSession(app: AppContext, req: Request, res: Response): Promise<void> {
   if (req.user) await app.prisma.session.updateMany({ where: { id: req.user.sessionId }, data: { revokedAt: new Date() } });
-  res.clearCookie(SESSION_COOKIE, { path: '/', httpOnly: true, sameSite: 'strict', secure: app.env.NODE_ENV === 'production' });
+  res.clearCookie(SESSION_COOKIE, { path: '/', httpOnly: true, ...sessionCookieOptions(app.env) });
 }
 
 /** Populate req.user from the session cookie when valid; never throws. */
@@ -110,7 +110,7 @@ export const readOrWrite: RequestHandler = (req, res, next) =>
  * approval) and, when present, an allowed Origin.
  */
 export function csrfProtection(app: AppContext, exemptPrefixes: string[]): RequestHandler {
-  const allowed = new Set([new URL(app.env.FRONTEND_URL).origin, new URL(app.env.API_URL).origin]);
+  const allowed = new Set([...allowedOrigins(app.env), new URL(app.env.API_URL).origin]);
   return (req: Request, _res: Response, next: NextFunction) => {
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
     if (exemptPrefixes.some((p) => req.path.startsWith(p))) return next();

@@ -25,6 +25,7 @@ import { api, errorMessage } from '../lib/api';
 import { formatBytes, formatCost, formatDateTime, formatNumber, formatSeconds } from '../lib/format';
 import type { VideoDetail as Detail } from '../lib/types';
 import { usePageTitle } from '../stores/header';
+import { apiUrl } from '../lib/config';
 
 function PublishDialog({
   video,
@@ -221,20 +222,20 @@ export default function VideoDetail() {
         }
         actions={
           <>
-            <a href={`/api/videos/${v.id}/download`} download>
+            <a href={apiUrl(`/api/videos/${v.id}/download`)} download>
               <Button>
                 <Download className="h-4 w-4" /> MP4
               </Button>
             </a>
             {v.subtitlePath ? (
-              <a href={`/api/videos/${v.id}/subtitles?format=srt`} download>
+              <a href={apiUrl(`/api/videos/${v.id}/subtitles?format=srt`)} download>
                 <Button>
                   <FileText className="h-4 w-4" /> SRT
                 </Button>
               </a>
             ) : null}
             {v.thumbnailPath ? (
-              <a href={`/api/videos/${v.id}/thumbnail`} download>
+              <a href={apiUrl(`/api/videos/${v.id}/thumbnail`)} download>
                 <Button>
                   <ImageIcon className="h-4 w-4" /> Thumbnail
                 </Button>
@@ -252,15 +253,15 @@ export default function VideoDetail() {
         <div className="space-y-4 xl:col-span-2">
           <Card className="overflow-hidden">
             <video
-              src={`/api/videos/${v.id}/preview`}
+              src={apiUrl(`/api/videos/${v.id}/preview`)}
               controls
               preload="metadata"
-              poster={v.thumbnailPath ? `/api/videos/${v.id}/thumbnail` : undefined}
+              poster={v.thumbnailPath ? apiUrl(`/api/videos/${v.id}/thumbnail`) : undefined}
               className="aspect-video w-full bg-black"
               aria-label={`Video: ${v.title}`}
             >
               {v.vttPath ? (
-                <track kind="captions" src={`/api/videos/${v.id}/subtitles?format=vtt&download=0`} srcLang="en" label="Captions" />
+                <track kind="captions" src={apiUrl(`/api/videos/${v.id}/subtitles?format=vtt&download=0`)} srcLang="en" label="Captions" />
               ) : null}
             </video>
           </Card>

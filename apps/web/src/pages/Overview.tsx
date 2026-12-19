@@ -22,6 +22,7 @@ import { api } from '../lib/api';
 import { cn, formatCost, formatDateTime, formatDuration, formatNumber, formatPercent, localTimeZone, relativeTime } from '../lib/format';
 import type { DashboardResponse } from '../lib/types';
 import { usePageTitle } from '../stores/header';
+import { apiUrl } from '../lib/config';
 
 export default function Overview() {
   usePageTitle('Overview');
@@ -308,7 +309,7 @@ export default function Overview() {
               {data.recentPublished.map((p) => (
                 <div key={p.id} className="flex items-center gap-3 px-4 py-2.5">
                   <img
-                    src={`/api/videos/${p.generatedVideo.id}/thumbnail`}
+                    src={apiUrl(`/api/videos/${p.generatedVideo.id}/thumbnail`)}
                     alt=""
                     className="h-9 w-16 shrink-0 rounded object-cover bg-surface-2"
                     loading="lazy"

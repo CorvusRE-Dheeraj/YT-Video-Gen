@@ -1,0 +1,67 @@
+# Publishes the compiled React frontend (apps/web) to GitHub Pages.
+#
+# One-time repository settings (needs an admin):
+#   Settings → Pages → Build and deployment → Source: "GitHub Actions"
+#   (with "Deploy from a branch" GitHub renders README.md with Jekyll instead of the app).
+# Optional repository variable (Settings → Secrets and variables → Actions → Variables):
+#   API_BASE_URL = https://api.example.com   (HTTPS origin of the hosted API; no secret, it is public)
+# Without API_BASE_URL the site shows the sign-in page with a "Backend not configured" notice.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/web/**'
+      - 'packages/**'
+      - 'package-lock.json'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build the frontend for /<repository>/
+        run: npm run build -w @studio/web
+        env:
+          VITE_BASE_PATH: /${{ github.event.repository.name }}/
+          VITE_API_BASE_URL: ${{ vars.API_BASE_URL }}
+          VITE_REQUIRE_API_URL: 'true'
+      - name: SPA routing and no Jekyll
+        run: |
+          cp apps/web/dist/index.html apps/web/dist/404.html
+          touch apps/web/dist/.nojekyll
+          # Source maps stay out of the public site.
+          find apps/web/dist -name '*.map' -delete
+          test -f apps/web/dist/index.html
+          grep -q "/${{ github.event.repository.name }}/assets/" apps/web/dist/index.html
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/web/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -83,8 +83,29 @@ const schema = z
     RENDER_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
     LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'silent']).default('info'),
     TRUST_PROXY: bool,
+    /**
+     * Session cookie SameSite. `strict` (default) suits a same-origin deployment (Vite proxy, nginx in Docker).
+     * `lax` suits a frontend and an API on sibling subdomains (app.example.com + api.example.com).
+     * `none` is needed only when the frontend is on another site (for example GitHub Pages); it forces Secure (HTTPS).
+     */
+    COOKIE_SAMESITE: z.enum(['strict', 'lax', 'none']).default('strict'),
+    /** Extra browser origins allowed by CORS and the CSRF Origin check (comma-separated), besides FRONTEND_URL's origin. */
+    CORS_ORIGINS: z.string().optional().default(''),
   })
   .superRefine((env, ctx) => {
+    for (const o of env.CORS_ORIGINS.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)) {
+      if (!/^https?:\/\/[^/\s]+$/.test(o))
+        ctx.addIssue({ code: 'custom', path: ['CORS_ORIGINS'], message: `"${o}" is not an origin (scheme://host[:port], no path)` });
+    }
+    if (env.COOKIE_SAMESITE === 'none' && env.NODE_ENV === 'production' && !env.API_URL.startsWith('https://')) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['COOKIE_SAMESITE'],
+        message: 'COOKIE_SAMESITE=none requires an https:// API_URL (Secure cookies)',
+      });
+    }
     if (env.NODE_ENV === 'production') {
       if (/change-me|example|dev-only/i.test(env.AUTH_SECRET)) {
         ctx.addIssue({ code: 'custom', path: ['AUTH_SECRET'], message: 'Use a random production secret' });
@@ -127,6 +148,24 @@ export function setEnvForTests(next: Env): void {
 
 export function googleOAuthConfigured(e: Env = env()): boolean {
   return Boolean(e.GOOGLE_CLIENT_ID && e.GOOGLE_CLIENT_SECRET);
+}
+
+/** Browser origins allowed to call the API with credentials (CORS) and to send state-changing requests (CSRF). */
+export function allowedOrigins(e: Env = env()): string[] {
+  const extra = e.CORS_ORIGINS.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return [...new Set([new URL(e.FRONTEND_URL).origin, ...extra])];
+}
+
+/** Session cookie attributes. SameSite=None is only valid together with Secure. */
+export function sessionCookieOptions(e: Env = env()): { sameSite: 'strict' | 'lax' | 'none'; secure: boolean } {
+  return { sameSite: e.COOKIE_SAMESITE, secure: e.NODE_ENV === 'production' || e.COOKIE_SAMESITE === 'none' };
+}
+
+/** Frontend URL for redirects (OAuth callback), without a trailing slash; may include a base path such as /YT-Video-Gen. */
+export function frontendBase(e: Env = env()): string {
+  return e.FRONTEND_URL.replace(/\/+$/, '');
 }
 
 export function googleRedirectUri(e: Env = env()): string {

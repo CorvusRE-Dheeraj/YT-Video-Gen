@@ -6,6 +6,7 @@ import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import { pinoHttp } from 'pino-http';
 import swaggerUi from 'swagger-ui-express';
+import { allowedOrigins } from './config/env.js';
 import type { AppContext } from './context.js';
 import type { ExecutionRuntime } from './engine/runtime.js';
 import { csrfProtection, requireAuth, sessionMiddleware } from './http/auth.js';
@@ -56,12 +57,13 @@ export function createApp(app: AppContext, runtime: ExecutionRuntime): Express {
           frameAncestors: ["'none'"],
         },
       },
-      crossOriginResourcePolicy: { policy: 'same-site' },
+      // A frontend on another site (COOKIE_SAMESITE=none, e.g. GitHub Pages) must be able to embed media from the API.
+      crossOriginResourcePolicy: { policy: app.env.COOKIE_SAMESITE === 'none' ? 'cross-origin' : 'same-site' },
     }),
   );
   server.use(
     cors({
-      origin: [new URL(app.env.FRONTEND_URL).origin],
+      origin: allowedOrigins(app.env),
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
       allowedHeaders: ['Content-Type', 'X-Studio-CSRF', 'X-Request-Id', 'Idempotency-Key'],

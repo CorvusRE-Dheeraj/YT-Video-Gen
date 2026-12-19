@@ -37,6 +37,7 @@ import { api } from '../../lib/api';
 import { cn, relativeTime } from '../../lib/format';
 import type { HealthResponse, Notification } from '../../lib/types';
 import { useHeader } from '../../stores/header';
+import { appUrl } from '../../lib/config';
 import { useUi } from '../../stores/ui';
 import { Menu } from '../ui/dialog';
 import { Badge, Button, Tooltip } from '../ui/primitives';
@@ -106,7 +107,7 @@ function Sidebar() {
       aria-label="Main navigation"
     >
       <div className="flex h-14 items-center gap-2.5 border-b border-line px-3.5">
-        <img src="/favicon.svg" alt="" className="h-7 w-7 shrink-0" />
+        <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="h-7 w-7 shrink-0" />
         {!collapsed ? (
           <div className="min-w-0 leading-tight">
             <div className="truncate text-sm font-semibold">AI Video Studio</div>
@@ -475,11 +476,11 @@ export function AppShell() {
       if (ev.status === 'FAILED')
         toast.error('Execution failed', {
           description: ev.errorMessage ?? undefined,
-          action: { label: 'Open', onClick: () => (window.location.href = `/executions/${ev.executionId}`) },
+          action: { label: 'Open', onClick: () => window.location.assign(appUrl(`/executions/${ev.executionId}`)) },
         });
       if (ev.status === 'WAITING_FOR_APPROVAL')
         toast.info('A video is waiting for your approval', {
-          action: { label: 'Review', onClick: () => (window.location.href = `/executions/${ev.executionId}`) },
+          action: { label: 'Review', onClick: () => window.location.assign(appUrl(`/executions/${ev.executionId}`)) },
         });
       if (ev.status === 'SUCCESS' || ev.status === 'FAILED') void qc.invalidateQueries({ queryKey: ['videos'] });
     }
